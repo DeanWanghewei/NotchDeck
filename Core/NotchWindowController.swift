@@ -35,11 +35,12 @@ final class NotchWindowController: NSObject {
         orderFront: { [weak self] in self?.panel?.orderFrontRegardless() },
         reattach: { [weak self] in
             guard let panel = self?.panel else { return }
-            // 先摘下再重挂，强制窗口服务器重算 Space 归属；
-            // canJoinAllSpaces 与 moveToActiveSpace 并存会触发 AppKit 断言。
+            // 先摘下再重挂，强制窗口服务器重算 Space 与应用集合归属。
+            // macOS 27 在全屏 Space 切换后可能只刷新其中一项，两个标志都要重新提交。
             panel.orderOut(nil)
             let behavior = panel.collectionBehavior
-            panel.collectionBehavior = behavior.subtracting(.canJoinAllSpaces)
+            panel.collectionBehavior = behavior
+                .subtracting([.canJoinAllSpaces, .canJoinAllApplications])
             panel.collectionBehavior = behavior
             DebugLog.write("present reattach window=\(panel.windowNumber)")
         },
@@ -58,10 +59,11 @@ final class NotchWindowController: NSObject {
                             defer: false)
         panel.isFloatingPanel = true
         panel.level = .statusBar
-        // canJoinAllSpaces 只描述 Space 归属；macOS 13+ 还需显式允许加入其他
-        // 应用的窗口集合/全屏空间，避免编辑器等应用的全屏窗口将面板排除在外。
+        // canJoinAllSpaces 只描述 Space 归属；canJoinAllApplications 才是浮动覆盖层
+        // 加入其他应用全屏 Space 的规则。两者同时保留，避免 macOS 27 在
+        // fullScreenAuxiliary 与应用集合规则叠加时把面板留在旧 Space。
         panel.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications,
-                                    .fullScreenAuxiliary, .stationary, .ignoresCycle]
+                                    .stationary, .ignoresCycle]
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = false

@@ -30,7 +30,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.notchdeck.app
         PRODUCT_NAME: NotchDeck
-        MARKETING_VERSION: "1.1.0"
+        MARKETING_VERSION: "1.1.1"
         CURRENT_PROJECT_VERSION: "1"
         GENERATE_INFOPLIST_FILE: true
         INFOPLIST_KEY_LSUIElement: true
@@ -64,6 +64,10 @@ schemes:
     build:
       targets:
         NotchDeck: all
+      # xcodegen ≥ 2.47.0 生成的 scheme 默认"匹配运行目标"：只构建当前机器的架构，
+      # Release 包因此丢掉 x86_64、Intel Mac 无法运行（v1.1.0 的发布包即如此）。
+      # 改回按 target 的构建设置走：Debug 仍只构建本机架构，Release 保持通用二进制。
+      buildArchitectures: useTargetSettings
     test:
       targets:
         - NotchDeckTests

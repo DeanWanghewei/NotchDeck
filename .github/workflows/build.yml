@@ -12,8 +12,10 @@ permissions:
   contents: write
 
 jobs:
-  build:
-    name: 测试与构建（macOS arm64）
+  # README 承诺 Xcode 15+ 即可构建：glassEffect 这类新 API 靠编译条件挡住，旧 SDK 下退回毛玻璃。
+  # 发布包不走这条工具链（见 build），但这一层没人守就会悄悄烂掉，旧 Xcode 的用户随之构建失败。
+  legacy:
+    name: 旧 SDK 测试（macOS 15 / Xcode 16.4）
     runs-on: macos-15
     steps:
       - name: Checkout
@@ -23,6 +25,46 @@ jobs:
         run: |
           sw_vers
           xcodebuild -version
+
+      # .xcodeproj 不入库（.gitignore 忽略 *.xcodeproj），由 project.yml 在 CI 现场生成
+      - name: 安装工具并生成工程
+        run: |
+          brew install xcodegen create-dmg
+          xcodegen generate
+
+      - name: 运行测试
+        run: |
+          set -o pipefail
+          # 本作业没有后面的构建步骤来创建 build/，先建好，tee 才落得下盘。
+          mkdir -p build
+          xcodebuild -project NotchDeck.xcodeproj -scheme NotchDeck test 2>&1 | tee build/ci-test.log | grep -E "Test Suite|Test Case.*(passed|failed)|error:|TEST" | tail -60
+
+      # 上面只保留输出的最后 60 行：按字母序靠前的套件里有用例失败时，失败明细全被截掉，
+      # 一次失败的运行只剩"整套测试失败"一句。这里把失败与跳过的用例、断言信息单独列出来。
+      - name: 失败明细
+        if: failure()
+        run: |
+          grep -E "Test Case.*(failed|skipped)|: error:|Executed [0-9]+ tests" build/ci-test.log | grep -v "urlSession" | sort -u | head -120
+
+  # 发布用的工具链必须与本机验证环境是同一个：README 记录的是 Xcode 27.2（Build 27B52）。
+  # v1.1.0 是用 runner 默认的 Xcode 16.4 发出去的——macOS 15 SDK 里没有 glassEffect，主打功能在
+  # 编译期就被条件挡掉，设置里的「液态玻璃面板」是灰的，而流水线全程是绿的。
+  build:
+    name: 测试、构建与发布（macOS 27 / Xcode 27.2）
+    needs: legacy
+    runs-on: xcode-27
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 选择 Xcode 27.2 并显示工具链
+        run: |
+          # 镜像默认是 27.1，不显式选择就会随镜像的默认值漂移。
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          sw_vers
+          xcodebuild -version
+          xcodebuild -version | grep -q "^Xcode 27.2$" ||
+            { echo "镜像里的 Xcode 不是 27.2：发布工具链与本机验证环境不一致，先更新 README 的验证环境再发"; exit 1; }
 
       # main 同时承载开发代码与旧客户端的公开目录，不能把未交付的功能宣传成可更新。
       - name: 检查公开目录不超前于正式版
@@ -49,8 +91,6 @@ jobs:
           mkdir -p build
           xcodebuild -project NotchDeck.xcodeproj -scheme NotchDeck test 2>&1 | tee build/ci-test.log | grep -E "Test Suite|Test Case.*(passed|failed)|error:|TEST" | tail -60
 
-      # 上面只保留输出的最后 60 行：按字母序靠前的套件里有用例失败时，失败明细全被截掉，
-      # 一次失败的运行只剩"整套测试失败"一句。这里把失败与跳过的用例、断言信息单独列出来。
       - name: 失败明细
         if: failure()
         run: |
@@ -66,6 +106,16 @@ jobs:
         run: |
           APP="build/ci/Build/Products/Release/NotchDeck.app"
           test -d "$APP" || { echo "未找到 $APP"; ls -R build/ci/Build/Products | head -20; exit 1; }
+          # 发布包必须是通用二进制：最低系统版本 macOS 13 并没有排除 Intel Mac。架构缩水时构建照样
+          # 成功、包照样能打出，只是 Intel 上打不开——v1.1.0 就这样发出去了（xcodegen 2.47.0 起
+          # 生成的 scheme 默认只构建运行目标的架构）。这里硬性断言，不让它再静默通过。
+          ARCHS=$(lipo -archs "$APP/Contents/MacOS/NotchDeck")
+          [ "$ARCHS" = "x86_64 arm64" ] || [ "$ARCHS" = "arm64 x86_64" ] ||
+            { echo "主程序架构为 [$ARCHS]，应为 x86_64 + arm64"; exit 1; }
+          # 主程序必须带上液态玻璃：v1.1.0 用 Xcode 16.4 构建，SDK 里没有 glassEffect，主打功能
+          # 整个缺失而流水线照样全绿。直接检查产物引用了哪个 API，不再把"构建成功"当成"功能在"。
+          nm -u "$APP/Contents/MacOS/NotchDeck" | grep -q glassEffect ||
+            { echo "主程序没有引用 SwiftUI 的 glassEffect：液态玻璃没有编进包里，检查发布用的 Xcode"; exit 1; }
           # 版本号以 project.yml 为源头，避免依赖生成的 Info.plist 键
           VERSION=$(sed -n 's/.*MARKETING_VERSION: "\(.*\)".*/\1/p' project.yml | head -1)
           test -n "$VERSION" || { echo "未解析到版本号"; exit 1; }

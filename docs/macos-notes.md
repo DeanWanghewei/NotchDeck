@@ -137,8 +137,21 @@
 ### 本机编译器比 CI 的宽松：发版前先让 main 的 CI 跑一遍
 
 - **现象**：v1.1.0 第一次打标签时，tag 触发的 CI 在"运行测试"一步编译失败：`Tests/PanelMorphTests.swift` 把 `NSColor` 的分量（CGFloat）直接装进 `(red: Double, …)` 元组返回。本机 Xcode 27.2 的编译器会在元组里自动做 CGFloat → Double 的转换，CI 是 macOS 15.8 + Xcode 16.4，不做这个转换。Release 步骤因此被跳过，没有发布出任何东西。
-- **约束**：本机只有一套 Xcode，这类差异在本地重现不了。CI 工具链是 Xcode 16.4（macOS 15 SDK），`glassEffect` 等新 API 必须用 `#if compiler(>=6.2)` 一类的编译期条件挡住（应用代码当时能编译过，正是因为原有代码保留了这层条件）。涉及数值类型的地方写显式转换，不要依赖编译器的隐式放宽。
-- **流程**：推 `v*` 标签就是发布。发版前先把待发布的提交推到 main 让 CI 跑绿——main 上的 CI 只构建不发布，是对 CI 工具链的真实验证。
+- **约束**：本机只有一套 Xcode，这类差异在本地重现不了。旧 SDK 作业的 CI 工具链是 Xcode 16.4（macOS 15 SDK），`glassEffect` 等新 API 必须用 `#if compiler(>=6.2)` 一类的编译期条件挡住（应用代码当时能编译过，正是因为原有代码保留了这层条件）。涉及数值类型的地方写显式转换，不要依赖编译器的隐式放宽。
+- **流程**：推 `v*` 标签就是发布。发版前先把待发布的提交推到 main 让 CI 跑绿——main 上的 CI 只构建不发布，是对两条 CI 工具链（旧 SDK 的 Xcode 16.4 与发布用的 27.2）的真实验证。
+
+### CI 每次现装最新版 xcodegen：2.47.0 起 Release 只出 arm64
+
+- **现象**：v1.1.0 发布出去的 DMG 只有 2.1 MB（v1.0.0 是 3.3 MB），而这一版的代码只增不减。拆开对比，除随附目录外包里其余文件大小完全一致，差别只在主程序：v1.0.0 是 x86_64 + arm64 通用二进制，v1.1.0 只有 arm64，Intel Mac 上打不开。整条流水线是绿的，没有任何一步报错。
+- **原因**：工作流用 `brew install xcodegen` 现装，拿到的是当天最新版。XcodeGen 2.47.0（2026-11-17 发布，比 v1.0.0 的构建晚一天）把生成的 scheme 默认改成"匹配运行目标"（scheme 里多出 `buildArchitectures = "Automatic"`），只构建运行目标的架构；此前按 target 的构建设置走，Release 的 `ONLY_ACTIVE_ARCH = NO` 得到通用二进制。两个版本之间 `project.yml` 没有任何与架构相关的改动。本机用 2.47.0 对同一份 `project.yml` 复现：Release 产物只有 arm64。
+- **约束**：`project.yml` 的 scheme 里显式写 `buildArchitectures: useTargetSettings`，不随工具默认值漂移；2.46.0 会忽略这个键，实测生成结果逐字节不变。打包步骤用 `lipo -archs` 断言主程序是 x86_64 + arm64——架构缩水时构建照样成功，不断言就会再次静默发布。本机的 xcodegen 可能落后于 CI，CI 上的生成结果才是发布依据。
+
+### 发布包的工具链决定功能在不在：CI 默认的 Xcode 16.4 构建不出液态玻璃
+
+- **现象**：v1.1.0 的发布说明以「液态玻璃面板」为主打功能，但发布出去的安装包里没有它：设置里的开关是灰的，副标题写着"需要 macOS 26 或更高版本"，而用户用的正是 macOS 26/27。整条流水线全程是绿的。
+- **原因**：工作流跑在 `macos-15` runner 上，用的是镜像默认的 Xcode 16.4（macOS 15 SDK）。SDK 里没有 `glassEffect`，`PanelSurfaceStyle.glassAvailable` 的 `#if compiler(>=6.2)` 在编译期就把它挡掉了——这层条件本是为了让旧 SDK 也能构建，结果让"功能没编进去"表现为一次成功的构建。本机的 Xcode 27.2 一直是绿的，所以本地从没暴露。
+- **怎么确认的**：比较 Release 产物的未定义符号。本机 Xcode 27.2 的构建里有 4 个引用 `glassEffect` 的 SwiftUI 符号，发布包里是 0 个，而两边作为对照的 `contentTransition` 都是 3 个。别拿 Debug 包的主程序做对照：Xcode 16 起开启预览支持时，它只是个约 40 KB 的启动器，真正的代码在 `NotchDeck.debug.dylib` 里。
+- **约束**：发布包必须用与本机验证环境同一个 Xcode 构建（`xcode-27` 镜像里显式选 27.2），并在打包前检查产物确实引用了 `glassEffect`。"构建成功"只说明代码能编译，不说明功能在包里；凡是靠编译条件挡住的新 API，都要有这样一道产物级的检查。旧 SDK 的可构建性由单独的作业守着（README 承诺 Xcode 15+ 可构建），不再兼任发布。
 
 ### 逐帧采样用例在没有刷新时钟的环境里跳过
 
