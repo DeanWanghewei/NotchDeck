@@ -60,6 +60,7 @@ final class NodeProcessScanner: ObservableObject {
     @Published private(set) var processes: [NodeProcessInfo] = []
 
     private var timer: Timer?
+    private var running = false
     private var isScanning = false
     private var generation = 0
     private var cancellation: Shell.Cancellation?
@@ -70,24 +71,54 @@ final class NodeProcessScanner: ObservableObject {
         self.injectedRunner = runner
     }
 
+    deinit {
+        cancellation?.cancel()
+        timer?.invalidate()
+    }
+
     func start() {
-        guard timer == nil else { return }
+        guard !running else { return }
+        running = true
         generation += 1
-        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            self?.scan()
-        }
+        // 启动时只预热一次快照，不挂后台常驻轮询：进程列表无历史趋势，
+        // 面板收起期间不应每 2 秒派生 lsof/ps 子进程；展开期间再开启实时轮询。
         scan()
     }
 
     func stop() {
+        running = false
         generation += 1
         cancellation?.cancel()
+        cancellation = nil
+        stopPolling()
+    }
+
+    func panelDidExpand() {
+        guard running else { return }
+        startPolling()
+        scan()
+    }
+
+    func panelDidCollapse() {
+        stopPolling()
+    }
+
+    private func startPolling() {
+        guard timer == nil, running else { return }
+        let scheduled = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.scan()
+        }
+        scheduled.tolerance = 0.3
+        timer = scheduled
+    }
+
+    private func stopPolling() {
         timer?.invalidate()
         timer = nil
     }
 
     func scan() {
-        guard timer != nil, !isScanning else { return }
+        guard running, !isScanning else { return }
         isScanning = true
         let version = generation
         let token = Shell.Cancellation()
@@ -97,7 +128,7 @@ final class NodeProcessScanner: ObservableObject {
             let result = Self.performScan(runner: self.makeRunner(token: token))
             DispatchQueue.main.async {
                 self.isScanning = false
-                guard self.timer != nil, self.generation == version else { return }
+                guard self.running, self.generation == version else { return }
                 self.processes = result
             }
         }

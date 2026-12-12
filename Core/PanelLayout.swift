@@ -56,10 +56,17 @@ struct PanelScreenGeometry {
                       y: frame.maxY - 5, width: width, height: 5)
     }
 
+    /// 悬停热区由两部分合并而成：
+    /// 1. 硬件刘海完整物理区域（光标藏进黑色刘海内任意深度均应响应，系统不会在此放置菜单项）；
+    /// 2. 屏幕顶沿 240×5pt 贴边引导带（承接向上甩鼠标的手势，同时不侵占刘海两侧下方的菜单栏点击区）。
+    /// 两部分上界均为 `frame.maxY`，不会延伸到上方外接显示器。
     func containsInHotZone(_ point: CGPoint) -> Bool {
-        guard let hotZone else { return false }
-        return point.x >= hotZone.minX && point.x <= hotZone.maxX &&
-            point.y > hotZone.minY && point.y <= hotZone.maxY
+        guard let notch, let topEdge = hotZone else { return false }
+        let inTopEdge = point.x >= topEdge.minX && point.x <= topEdge.maxX &&
+            point.y > topEdge.minY && point.y <= topEdge.maxY
+        let inHardwareNotch = point.x >= notch.minX && point.x <= notch.maxX &&
+            point.y > notch.minY && point.y <= notch.maxY
+        return inTopEdge || inHardwareNotch
     }
 }
 

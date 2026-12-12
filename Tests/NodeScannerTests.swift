@@ -170,6 +170,52 @@ final class NodeScannerTests: XCTestCase {
         XCTAssertNil(entry.memoryMB)
     }
 
+    @MainActor
+    func testScannerWarmsOnceWhileCollapsedAndPollsOnlyWhenPanelIsExpanded() {
+        let pid = getpid()
+        var lsofCalls = 0
+        let lock = NSLock()
+        let scanner = NodeProcessScanner(runner: { path, _ in
+            if path == "/usr/sbin/lsof" {
+                lock.lock()
+                lsofCalls += 1
+                lock.unlock()
+                return Shell.Result(output: "p\(pid)\ncfake-tool\nf3\nn127.0.0.1:5432\n",
+                                    errorOutput: "", completion: .exited(0), outputTruncated: false)
+            }
+            return nil
+        })
+
+        let initial = expectation(description: "启动预热完成一次扫描")
+        let sub = scanner.$processes.dropFirst().first().sink { _ in initial.fulfill() }
+        scanner.start()
+        defer { scanner.stop() }
+        wait(for: [initial], timeout: 2)
+        withExtendedLifetime(sub) {}
+
+        // 面板未展开时等待超过一个 2s 周期，不应继续后台轮询 lsof
+        let idleWait = expectation(description: "收起态静默等待")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.3) { idleWait.fulfill() }
+        wait(for: [idleWait], timeout: 3)
+        lock.lock()
+        let callsWhileCollapsed = lsofCalls
+        lock.unlock()
+        XCTAssertEqual(callsWhileCollapsed, 1, "面板收起期间不应后台持续轮询 lsof")
+
+        // 展开时立即触发新一轮扫描
+        let expandedRefresh = expectation(description: "展开触发即时扫描")
+        let expandSub = scanner.$processes.dropFirst().first().sink { _ in expandedRefresh.fulfill() }
+        scanner.panelDidExpand()
+        wait(for: [expandedRefresh], timeout: 2)
+        withExtendedLifetime(expandSub) {}
+        scanner.panelDidCollapse()
+
+        lock.lock()
+        let callsAfterExpand = lsofCalls
+        lock.unlock()
+        XCTAssertGreaterThanOrEqual(callsAfterExpand, 2)
+    }
+
     // MARK: - 注入用执行器
 
     /// 模拟 lsof / ps 的输出与退出状态；ps 的两个调用（指标行、comm 行）分别可控

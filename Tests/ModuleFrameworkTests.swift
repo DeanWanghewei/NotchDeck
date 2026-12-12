@@ -184,6 +184,30 @@ final class ModuleFrameworkTests: XCTestCase {
         XCTAssertEqual(module.events, ["start", "stop"])
     }
 
+    @MainActor
+    func testHighFrequencyDataSamplingDoesNotInvalidateAppModelContainer() {
+        let module = SamplingComponent()
+        let app = AppModel(settings: settings, modules: [ModuleBox(module)])
+        defer { app.shutdown() }
+        settleMainQueue()
+
+        var appInvalidations = 0
+        let sub = app.objectWillChange.sink { appInvalidations += 1 }
+        // 子模块连续更新内部采样读数但可用性未变：不应触发 AppModel 顶层重算与重绘
+        for tick in 1...5 {
+            module.reading = tick
+        }
+        settleMainQueue()
+        XCTAssertEqual(appInvalidations, 0)
+
+        // 可用性实际变化时仍立即通知宿主更新
+        module.isAvailable = false
+        settleMainQueue()
+        XCTAssertGreaterThanOrEqual(appInvalidations, 1)
+        XCTAssertNil(app.activeTabID)
+        withExtendedLifetime(sub) {}
+    }
+
     func testComponentPreferencesAreIsolatedAndSurviveRestart() {
         let first = settings.modulePreferences(for: "first", default: ClockPreferences())
         let second = settings.modulePreferences(for: "second", default: ClockPreferences())
@@ -259,4 +283,8 @@ private final class InvalidComponent: FixtureComponent {
     override class var descriptor: ModuleDescriptor {
         ModuleDescriptor(id: " ", title: "无效组件", systemImage: "circle", summary: "无效 ID")
     }
+}
+
+private final class SamplingComponent: FixtureComponent {
+    @Published var reading = 0
 }

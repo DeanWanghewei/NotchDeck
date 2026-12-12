@@ -15,6 +15,7 @@ final class ClockModule: ObservableObject, NotchModule {
     @Published private(set) var date = Date()
     let preferences: ModulePreferences<ClockPreferences>
     private var timer: Timer?
+    private var running = false
 
     init(settings: SettingsStore = .shared) {
         preferences = settings.modulePreferences(for: Self.descriptor.id, default: ClockPreferences())
@@ -23,18 +24,36 @@ final class ClockModule: ObservableObject, NotchModule {
     deinit { timer?.invalidate() }
 
     func start() {
-        guard timer == nil else { return }
+        guard !running else { return }
+        running = true
         date = Date()
+    }
+
+    func stop() {
+        running = false
+        stopTicking()
+    }
+
+    func panelDidExpand() {
+        guard running else { return }
+        date = Date()
+        startTicking()
+    }
+
+    func panelDidCollapse() {
+        stopTicking()
+    }
+
+    private func startTicking() {
+        guard timer == nil, running else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.date = Date() }
         timer?.tolerance = 0.1
     }
 
-    func stop() {
+    private func stopTicking() {
         timer?.invalidate()
         timer = nil
     }
-
-    func panelDidExpand() { date = Date() }
     func content() -> some View { ClockView(module: self, preferences: preferences) }
     func settingsContent() -> some View { ClockModuleSettingsView(preferences: preferences) }
 }

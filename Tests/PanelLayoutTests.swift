@@ -98,15 +98,25 @@ final class PanelLayoutTests: XCTestCase {
         XCTAssertTrue(screen.visibleFrame.contains(layout.frame))
     }
 
-    func testHotZoneDoesNotLeakIntoDisplayAboveAndSupportsNegativeCoordinates() {
+    func testHotZoneCoversFullHardwareNotchAndTopEdgeShoulderWithoutLeaking() {
         var screen = notchedScreen
         screen.frame.origin = CGPoint(x: -1512, y: -982)
         screen.auxiliaryTopLeftArea = .zero
         screen.auxiliaryTopRightArea = .zero
+        // 硬件刘海完整高度（38pt：y ∈ (-38, 0]，x ∈ [-846, -666]）内部任意深度均可呼出
         XCTAssertTrue(screen.containsInHotZone(CGPoint(x: -756, y: 0)))
         XCTAssertTrue(screen.containsInHotZone(CGPoint(x: -756, y: -4)))
+        XCTAssertTrue(screen.containsInHotZone(CGPoint(x: -756, y: -20)))
+        XCTAssertTrue(screen.containsInHotZone(CGPoint(x: -756, y: -37)))
+        XCTAssertFalse(screen.containsInHotZone(CGPoint(x: -756, y: -38)))
+        XCTAssertFalse(screen.containsInHotZone(CGPoint(x: -756, y: -39)))
+        // 刘海两侧肩部引导带（x ∈ [-876, -846) 与 (-666, -636]）仅顶沿 5pt 响应，不侵占下方菜单栏
+        XCTAssertTrue(screen.containsInHotZone(CGPoint(x: -860, y: -4)))
+        XCTAssertFalse(screen.containsInHotZone(CGPoint(x: -860, y: -6)))
+        XCTAssertTrue(screen.containsInHotZone(CGPoint(x: -650, y: -4)))
+        XCTAssertFalse(screen.containsInHotZone(CGPoint(x: -650, y: -6)))
+        // 不延伸到上方显示器或热区外侧
         XCTAssertFalse(screen.containsInHotZone(CGPoint(x: -756, y: 1)))
-        XCTAssertFalse(screen.containsInHotZone(CGPoint(x: -756, y: -6)))
         XCTAssertFalse(screen.containsInHotZone(CGPoint(x: -900, y: -2)))
     }
 }

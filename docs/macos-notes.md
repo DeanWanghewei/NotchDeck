@@ -27,6 +27,17 @@
 - `NSWindow.isOnActiveSpace` 与**外部进程**读 `CGWindowListCopyWindowInfo` 的 `kCGWindowIsOnscreen` 在 Space 扰动后可能谎报"不可见"（面板实际在屏）。调试/自动化脚本勿依赖外部窗口列表判断面板可见性。
 - 进程内枚举 `.optionOnScreenOnly` 列表，再核对自身 `kCGWindowNumber`，见 `PanelVisibility.isOnScreen`。它能确认窗口在当前屏幕列表中，但不证明像素未被其他窗口遮挡；面板仍需保留 `.statusBar` 层级与全屏辅助窗口配置。
 
+### macOS 27.3（26C60）全屏搁浅复盘与呼出链路加固（2026-12-12）
+
+本机运行 v1.1.1 四天的 `/tmp/notchdeck-debug.log` 捕获了 150 次 `present reattach` 与 9 次 `present stranded`（均集中于同一个长期存活的 `window=161`），结合代码时序审计定位出四处叠加缺陷并一次性修复：
+
+1. **非激活面板缺 `.fullScreenAuxiliary` 在原生全屏 Space 被拒**：SDK `NSWindow.h` 规定 `.canJoinAllApplications` 仅在窗口具备全屏资格（*"when eligible"*）时允许加入其他应用的全屏 Space，而资格位正是第五组的 `.fullScreenAuxiliary`。v1.1.1 移除 `.fullScreenAuxiliary` 后，非激活 `.accessory` 面板在原生全屏 Space 下连续 4 次 `reattach` 均无法进入 `.optionOnScreenOnly`。现已恢复 `[.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .stationary, .ignoresCycle]`，并在重挂时完整剥离再提交三项归属标志。
+2. **陈旧 `windowID` 分级升级重建 + 跨 Space 收起态预刷新**：同一个 `NSPanel` 跨多日 Space 创建/销毁后，窗口服务器侧的 Space 关联可能陈旧化（表现为每次跨 Space 首次 `orderFrontRegardless` 均留在旧 Space，需等 0.1s 异步重挂，极端时重挂亦失效）。修复为两级机制：
+   - 收起期间收到 `activeSpaceDidChange` / `didWake` / `didChangeScreenParameters` 时打标，下次展开置前前预先同步重提归属，消除首次 0.1s 空转；
+   - `PanelVisibilityRecovery` 首次未上屏执行轻量重挂，第二次仍未上屏直接升级为**重建 `NSPanel`**（把同一个 `NSHostingView` 迁移到新窗口，获取全新 `windowNumber` 向窗口服务器重新注册，保留全部 SwiftUI 状态）。
+3. **挂载超时（`mountTimeout`）与 `holdDuration` 的竞态死锁**：旧实现从 `expand()` 调用时刻（挂载前）就按 `holdDuration`（常规 0.45s，减弱动态效果仅 0.12s）预约切到 `.expanded`，早于 `mountTimeout`（0.50s）；而 `didMount` 与 `mountTimeout` 均检查 `state == .expanding`。结果 `mountTimeout` 成为永远不触发的死代码，且一旦首帧 `onAppear` 因跨 Space 恢复或主线程繁忙晚于 `holdDuration` 到达，`didMount` 被 `.expanded` 拒掉，面板就卡在 `state == .expanded` 但 `appModel.isExpanded == false`（0 高度折叠空轮廓）永久隐形死锁。现改为仅在 `didMount` 真正将 `appModel.isExpanded` 翻转为 `true` 时才起算 `holdDuration`，未挂载前保持 `.expanding`，超时（0.8s）可靠回滚回 `.collapsed`。
+4. **物理黑刘海下半段热区盲区与收起折返**：内置刘海屏硬件刘海高 32~38pt（`safeAreaInsets.top`），旧热区仅取顶沿 5pt，光标移入黑色刘海中下部（视觉已消失在刘海内）却不触发展开；且 `.collapsing` 期间 `MouseTracker` 不响应重新悬停。现将热区扩展为"完整硬件刘海矩形 ∪ 顶沿 240×5pt 引导带"（不侵占两侧菜单栏点击区、不越过 `frame.maxY` 泄漏到上方显示器），挂入 `.common` RunLoop 模式，并允许 `.collapsing` 期间悬停折返。
+
 ### 崩溃组合（禁止使用）
 
 - `collectionBehavior` 上 `union(.moveToActiveSpace)` 与 `canJoinAllSpaces` 并存 → 断言崩溃（27.2 实测，调试期间真实崩过一次）。

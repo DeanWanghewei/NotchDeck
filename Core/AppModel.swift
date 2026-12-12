@@ -20,8 +20,14 @@ final class AppModel: ObservableObject {
     let settings: SettingsStore
     let marketplace: PluginMarketplace
 
+    private struct AvailabilitySnapshot: Equatable {
+        let id: String
+        let isAvailable: Bool
+    }
+
     private var cancellables: Set<AnyCancellable> = []
     private var isRunning = true
+    private var lastAvailability: [AvailabilitySnapshot] = []
 
     /// 可注入组件与偏好域，测试和预览不必启动内置采集器或读取用户媒体配置。
     init(settings: SettingsStore, modules: [ModuleBox], plugins: [PluginImplementation] = [],
@@ -34,12 +40,16 @@ final class AppModel: ObservableObject {
         marketplace = PluginMarketplace(settings: settings, registry: registry, implementations: plugins,
                                         bundledCatalog: catalog, appVersion: appVersion, fetch: catalogFetch)
 
-        registry.objectWillChange
+        // 模块列表增删立即通知顶层视图；子模块每秒的数据采样（CPU、时钟等）也会经由
+        // ModuleBox 冒泡触发 registry.objectWillChange，此处仅在模块集合或 isAvailable
+        // 实际改变时才刷新宿主布局，避免面板收起或打开设置页时每秒重复重排整棵模块树。
+        registry.$boxes
+            .dropFirst()
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
         registry.objectWillChange
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.updateModules() }
+            .sink { [weak self] _ in self?.reconcileRegistryIfNeeded() }
             .store(in: &cancellables)
         settings.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
@@ -52,9 +62,21 @@ final class AppModel: ObservableObject {
         updateModules()
     }
 
+    private func currentAvailability() -> [AvailabilitySnapshot] {
+        registry.boxes.map { AvailabilitySnapshot(id: $0.id, isAvailable: $0.isAvailable()) }
+    }
+
+    private func reconcileRegistryIfNeeded() {
+        guard isRunning else { return }
+        guard currentAvailability() != lastAvailability else { return }
+        objectWillChange.send()
+        updateModules()
+    }
+
     private func updateModules() {
         guard isRunning else { return }
         registry.updateActivity(settings: settings)
+        lastAvailability = currentAvailability()
         if !tabModules.contains(where: { $0.id == activeTabID }) {
             let next = tabModules.first?.id
             if activeTabID != next { activeTabID = next }
