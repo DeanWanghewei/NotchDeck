@@ -187,7 +187,7 @@ final class SubscriptionQuotaModule: ObservableObject, NotchModule {
             let key = accountID + ":" + window.id
             guard alertGate.shouldNotify(key: key, value: window.usedPercent, threshold: Double(threshold), cycle: window.resetsAt) else { continue }
             notifications.send(AppNotification(id: "subscriptions." + key, title: "订阅额度提醒",
-                body: "\(account.displayName(in: displayedAccounts)) · \(account.provider.title) · \(window.title)已用 \(window.usedPercent.formatted())%（阈值 \(threshold)%）")) { [weak self] delivered in
+                body: "\(account.displayName(in: preferences.value.accounts)) · \(account.provider.title) · \(window.title)已用 \(window.usedPercent.formatted())%（阈值 \(threshold)%）")) { [weak self] delivered in
                 if !delivered { self?.alertGate.retry(key: key) }
             }
         }

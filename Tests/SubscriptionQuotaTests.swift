@@ -214,6 +214,14 @@ final class SubscriptionQuotaTests: XCTestCase {
         }
     }
 
+    func testPeriodLabelShortensOnlyNumericTimeUnits() {
+        for (title, expected) in [("5 小时", "5h"), ("视频 · 5 小时", "视频 · 5h"),
+                                  ("15 分钟", "15m"), ("2 天", "2d"), ("每周", "每周"), ("工具调用", "工具调用")] {
+            let window = SubscriptionQuotaWindow(id: "w", title: title, usedPercent: 28)
+            XCTAssertEqual(window.periodLabel, expected)
+        }
+    }
+
     func testRemainingDurationUsesMinuteGranularity() {
         let now = Date(timeIntervalSince1970: 1_782_086_400)
         func window(seconds: TimeInterval) -> SubscriptionQuotaWindow {
@@ -221,20 +229,20 @@ final class SubscriptionQuotaTests: XCTestCase {
                                     resetsAt: seconds == 0 ? nil : now.addingTimeInterval(seconds))
         }
         XCTAssertNil(window(seconds: -30).remainingDuration(now: now))
-        XCTAssertEqual(window(seconds: 15).remainingDuration(now: now), "0h1m")
-        XCTAssertEqual(window(seconds: 59 * 60 + 59).remainingDuration(now: now), "0h59m")
-        XCTAssertEqual(window(seconds: 3600).remainingDuration(now: now), "1h0m")
+        XCTAssertEqual(window(seconds: 15).remainingDuration(now: now), "1m")
+        XCTAssertEqual(window(seconds: 59 * 60 + 59).remainingDuration(now: now), "1h")
+        XCTAssertEqual(window(seconds: 3600).remainingDuration(now: now), "1h")
         XCTAssertEqual(window(seconds: 2 * 3600 + 5 * 60).remainingDuration(now: now), "2h5m")
-        XCTAssertEqual(window(seconds: 2 * 86_400).remainingDuration(now: now), "48h0m")
-        XCTAssertEqual(window(seconds: 2 * 86_400 + 3 * 3600 + 17 * 60).remainingDuration(now: now), "51h17m")
+        XCTAssertEqual(window(seconds: 2 * 86_400).remainingDuration(now: now), "2d")
+        XCTAssertEqual(window(seconds: 2 * 86_400 + 3 * 3600 + 17 * 60).remainingDuration(now: now), "2d3h17m")
         XCTAssertNil(window(seconds: 0).remainingDuration(now: now))
     }
 
-    func testWeeklyRemainingDurationKeepsDaysHoursAndMinutes() {
+    func testRemainingDurationOmitsZeroUnitsAcrossPeriods() {
         let now = Date(timeIntervalSince1970: 1_782_086_400)
         for title in ["每周", "视频 · 每周"] {
-            for (seconds, expected) in [(15.0, "0d0h1m"), (3600.0, "0d1h0m"),
-                                        (86400.0, "1d0h0m"), (184620.0, "2d3h17m")] {
+            for (seconds, expected) in [(15.0, "1m"), (3600.0, "1h"),
+                                        (86400.0, "1d"), (86700.0, "1d5m"), (184620.0, "2d3h17m")] {
                 let window = SubscriptionQuotaWindow(id: "weekly", title: title, usedPercent: 28,
                                                      resetsAt: now.addingTimeInterval(seconds))
                 XCTAssertEqual(window.remainingDuration(now: now), expected)
@@ -247,21 +255,19 @@ final class SubscriptionQuotaTests: XCTestCase {
         XCTAssertEqual(other.remainingDuration(now: now), "2d3h17m")
         let primary = SubscriptionQuotaWindow(id: "primary", title: "主要周期", usedPercent: 28,
                                              resetsAt: now.addingTimeInterval(3600))
-        XCTAssertEqual(primary.remainingDuration(now: now), "1h0m")
+        XCTAssertEqual(primary.remainingDuration(now: now), "1h")
     }
 
-    func testResetDescriptionCombinesRemainingAndAbsoluteMoment() {
+    func testResetDescriptionHighlightsCountdownAndStates() {
         let now = Date(timeIntervalSince1970: 1_782_086_400)
-        let utc = TimeZone(identifier: "UTC")!
         let today = SubscriptionQuotaWindow(id: "w", title: "5 小时", usedPercent: 28,
                                             resetsAt: now.addingTimeInterval(3300))
-        // 绝对时刻统一 yyyy-MM-dd HH:mm:ss，今天与跨天不再切换口径。
-        XCTAssertEqual(today.resetDescription(now: now, timeZone: utc),
-                       "还剩 0h55m · 2026-06-22 00:55:00 重置")
+        XCTAssertEqual(today.resetDescription(now: now),
+                       "55m 后重置")
         let crossDay = SubscriptionQuotaWindow(id: "w", title: "每周", usedPercent: 38,
                                                resetsAt: now.addingTimeInterval(2 * 86_400 + 3600))
-        XCTAssertEqual(crossDay.resetDescription(now: now, timeZone: utc),
-                       "还剩 2d1h0m · 2026-06-24 01:00:00 重置")
+        XCTAssertEqual(crossDay.resetDescription(now: now),
+                       "2d1h 后重置")
         XCTAssertEqual(SubscriptionQuotaWindow(id: "w", title: "每周", usedPercent: 38,
                                                resetsAt: now.addingTimeInterval(-1))
             .resetDescription(now: now), "周期已到，等待刷新")
@@ -274,7 +280,7 @@ final class SubscriptionQuotaTests: XCTestCase {
         let utc = TimeZone(identifier: "UTC")!
         let window = SubscriptionQuotaWindow(id: "w", title: "每周", usedPercent: 38, resetsAt: now.addingTimeInterval(3300))
         XCTAssertEqual(window.resetHelpDescription(now: now, timeZone: utc),
-                       "还剩 0d0h55m，重置于 2026-06-22 00:55:00")
+                       "55分钟后重置，重置于 2026-06-22 00:55:00")
         let expired = SubscriptionQuotaWindow(id: "w", title: "每周", usedPercent: 38, resetsAt: now.addingTimeInterval(-1))
         XCTAssertEqual(expired.resetHelpDescription(now: now), "周期已到，等待刷新")
         let missing = SubscriptionQuotaWindow(id: "w", title: "每周", usedPercent: 38, resetsAt: nil)
@@ -969,6 +975,30 @@ final class SubscriptionQuotaTests: XCTestCase {
         XCTAssertEqual(SubscriptionQuotaView.orderedGLMWindows([]), [])
     }
 
+    func testQuotaFilterGroupsServicesAndRecoversAfterDisablingOne() {
+        let accounts = [SubscriptionAccount(id: "c1", provider: .codex),
+                        SubscriptionAccount(id: "m1", provider: .minimaxCN),
+                        SubscriptionAccount(id: "c2", provider: .codex)]
+        let providers = SubscriptionQuotaView.providers(in: accounts)
+        XCTAssertEqual(providers, [.codex, .minimaxCN])
+        func ids(_ filter: SubscriptionProvider?) -> [String] {
+            SubscriptionQuotaView.accountRows(accounts, selected: filter).flatMap { $0.map(\.id) }
+        }
+        XCTAssertEqual(ids(nil), ["c1", "c2", "m1"])
+        XCTAssertEqual(ids(.codex), ["c1", "c2"])
+        XCTAssertEqual(ids(.glm), ids(nil))
+    }
+
+    func testQuotaLabelsDisambiguateAliasesAndKeepSettingsNumbers() {
+        let accounts = [SubscriptionAccount(provider: .glm, alias: " 工作 ", enabled: false),
+                        SubscriptionAccount(provider: .glm),
+                        SubscriptionAccount(provider: .glm, alias: "工作"),
+                        SubscriptionAccount(provider: .codex, alias: "工作")]
+        XCTAssertEqual(accounts.map { $0.displayName(in: accounts, showsProvider: false) },
+                       ["工作 · 1", "账号 2", "工作 · 3", "工作"])
+        XCTAssertEqual(accounts[1].displayName(in: accounts), "GLM 账号 2")
+    }
+
     func testAccountRowsPairOnlySameProvidersAndKeepOddAccounts() {
         let accounts = [SubscriptionAccount(id: "c1", provider: .codex),
                         SubscriptionAccount(id: "g1", provider: .glm),
@@ -987,8 +1017,8 @@ final class SubscriptionQuotaTests: XCTestCase {
         withFixture { settings, secrets, client in
             let module = SubscriptionQuotaModule(settings: settings, clients: client.clients, secrets: secrets)
             let accounts = [SubscriptionAccount(provider: .glm, alias: "个人订阅"),
-                            SubscriptionAccount(provider: .glm, alias: "工作订阅"),
-                            SubscriptionAccount(provider: .minimaxCN, alias: "M Plan")]
+                            SubscriptionAccount(provider: .minimaxCN, alias: "M Plan"),
+                            SubscriptionAccount(provider: .glm, alias: "工作订阅")]
             accounts.forEach { secrets.keys[$0.id] = "test-only-not-a-real-key" }
             accounts.filter { $0.provider == .minimaxCN }.forEach { secrets.minimaxKeys[$0.id] = "test-only-not-a-real-key" }
             module.preferences.update { $0.accounts = accounts }
@@ -1007,18 +1037,23 @@ final class SubscriptionQuotaTests: XCTestCase {
                 .init(id: "weekly", title: "每周", usedPercent: 19,
                       resetsAt: Date().addingTimeInterval(3 * 86_400 + 5 * 3600)),
             ], fetchedAt: Date())
-            client.glm.forEach { $0.completion(.success(snapshot)) }
+            client.glm.first?.completion(.success(snapshot))
+            client.glm.last?.completion(.success(.init(plan: "Pro", windows: [
+                .init(id: "weekly", title: "每周", usedPercent: 106, resetsAt: Date().addingTimeInterval(184620)),
+                .init(id: "short", title: "5 小时", usedPercent: 24, resetsAt: Date().addingTimeInterval(7500)),
+                .init(id: "extra", title: "工具调用", usedPercent: 46, resetsAt: nil)
+            ], fetchedAt: Date())))
             client.minimax.forEach { $0.completion(.success(minimaxSnapshot)) }
             settle()
             for dark in [false, true] {
-                for mode in ["cards", "rings", "rings-narrow", "compact", "settings"] {
-                    let renderWidth: CGFloat = mode == "rings-narrow" ? 360 : 480
+                for mode in ["cards", "rings", "rings-narrow", "compact", "compact-narrow", "settings"] {
+                    let renderWidth: CGFloat = mode.hasSuffix("-narrow") ? 360 : 480
                     // 设置页随 Section 增多变长，渲染帧取最高视图的完整高度。
-                    let renderHeight: CGFloat = mode == "settings" ? 880 : 540
+                    let renderHeight: CGFloat = mode == "settings" ? 880 : 580
                     let view: AnyView = mode == "settings" ?
                         AnyView(Form { SubscriptionQuotaSettingsView(module: module, preferences: module.preferences) }.formStyle(.grouped)) :
                         AnyView(SubscriptionQuotaView(module: module, preferences: module.preferences)
-                            .environment(\.modulePresentation, .init(placement: .tab, displayModeID: mode == "rings-narrow" ? "rings" : mode)))
+                            .environment(\.modulePresentation, .init(placement: .tab, displayModeID: mode.replacingOccurrences(of: "-narrow", with: ""))))
                     let host = NSHostingView(rootView: view.padding(16).frame(width: renderWidth, height: renderHeight, alignment: .topLeading)
                         .background(dark ? Color.black : Color.white).environment(\.colorScheme, dark ? .dark : .light))
                     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: renderWidth, height: renderHeight), styleMask: [.borderless], backing: .buffered, defer: false)

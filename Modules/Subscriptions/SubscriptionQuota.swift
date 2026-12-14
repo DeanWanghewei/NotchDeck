@@ -41,36 +41,35 @@ struct SubscriptionQuotaSnapshot: Equatable {
 }
 
 extension SubscriptionQuotaWindow {
-    /// 距重置的剩余时长（分钟粒度），供文字与悬浮提示共用。
-    func remainingDuration(now: Date = Date()) -> String? {
-        guard let reset = resetsAt else { return nil }
-        let remaining = reset.timeIntervalSince(now)
-        // 不足一分钟按 1 分钟显示，避免与“已到期”之间来回跳。
-        let minutes = remaining > 0 ? max(1, Int(remaining / 60)) : 0
-        guard minutes > 0 else { return nil }
-        let hours = minutes / 60
-        let rest = minutes % 60
-        // 周窗口临近重置仍保留 0d，避免同一周期在天/小时格式之间切换；
-        // MiniMax 的窗口名称可能带模型前缀，不能只匹配完整的“每周”。
-        if title.hasSuffix("周") || (!title.hasSuffix("5 小时") && minutes >= 1440) {
-            return "\(minutes / 1440)d\(hours % 24)h\(rest)m"
-        }
-        return "\(hours)h\(rest)m"
+    /// 只缩写面板中的数字周期，保留原始标题供排序、通知和旁白使用。
+    var periodLabel: String {
+        title.replacingOccurrences(of: #"([0-9]+) 小时"#, with: "$1h", options: .regularExpression)
+            .replacingOccurrences(of: #"([0-9]+) 分钟"#, with: "$1m", options: .regularExpression)
+            .replacingOccurrences(of: #"([0-9]+) 天"#, with: "$1d", options: .regularExpression)
     }
 
-    /// 行内重置说明：剩余时长与绝对时间点同现，便于直接对照官方用量页；
-    /// 绝对时刻统一按 `yyyy-MM-dd HH:mm:ss` 展示，不因“今天/跨天”切换口径。
-    func resetDescription(now: Date = Date(), timeZone: TimeZone = .current) -> String {
-        guard let reset = resetsAt else { return "服务未提供重置时间" }
+    /// 向上取整到分钟，刚好一小时的窗口不会因渲染耗时立刻变成 59 分钟。
+    func remainingDuration(now: Date = Date(), expanded: Bool = false) -> String? {
+        guard let reset = resetsAt, reset > now,
+              let minutes = Int(exactly: ceil(reset.timeIntervalSince(now) / 60)) else { return nil }
+        let units = [(minutes / 1440, expanded ? "天" : "d"),
+                     (minutes / 60 % 24, expanded ? "小时" : "h"),
+                     (minutes % 60, expanded ? "分钟" : "m")]
+        return units.filter { $0.0 > 0 }.map { "\($0.0)\($0.1)" }.joined()
+    }
+
+    func resetDescription(now: Date = Date()) -> String {
+        guard resetsAt != nil else { return "服务未提供重置时间" }
         guard let duration = remainingDuration(now: now) else { return "周期已到，等待刷新" }
-        return "还剩 \(duration) · \(TimeFormat.string(reset, style: .dateTime, timeZone: timeZone)) 重置"
+        return "\(duration) 后重置"
     }
 
-    /// 悬浮提示与行内同口径（完整年月日时分秒），便于复制对照官方用量页。
+    /// 精确时刻留给悬浮提示和旁白，避免长日期挤占每个账号的读数。
     func resetHelpDescription(now: Date = Date(), timeZone: TimeZone = .current) -> String {
-        guard let reset = resetsAt else { return "服务未提供重置时间" }
-        guard let duration = remainingDuration(now: now) else { return "周期已到，等待刷新" }
-        return "还剩 \(duration)，重置于 \(TimeFormat.string(reset, style: .dateTime, timeZone: timeZone))"
+        guard let reset = resetsAt, let duration = remainingDuration(now: now, expanded: true) else {
+            return resetDescription(now: now)
+        }
+        return "\(duration)后重置，重置于 \(TimeFormat.string(reset, style: .dateTime, timeZone: timeZone))"
     }
 }
 

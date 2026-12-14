@@ -7,14 +7,22 @@ struct SubscriptionQuotaView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var appeared = false
+    @State private var selectedProvider: SubscriptionProvider?
 
     private var compact: Bool { presentation.displayModeID == "compact" }
     private var rings: Bool { presentation.displayModeID == "rings" }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let accounts = module.displayedAccounts
+        let providers = Self.providers(in: accounts)
+        let rows = Self.accountRows(accounts, selected: selectedProvider)
+        let visible = rows.flatMap { $0 }
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Label("订阅额度", systemImage: "chart.bar.xaxis").font(.headline)
+                if accounts.count > 1 {
+                    Text("\(visible.count) 个账号").font(.caption).foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button { module.refresh() } label: {
                     Image(systemName: "arrow.clockwise")
@@ -25,19 +33,28 @@ struct SubscriptionQuotaView: View {
                 Button { openSettings() } label: { Image(systemName: "gearshape") }
                     .buttonStyle(.plain).help("管理订阅账号")
             }
-            if module.displayedAccounts.isEmpty {
+            if providers.count > 1 {
+                Picker("按服务筛选", selection: $selectedProvider) {
+                    Text("全部").tag(SubscriptionProvider?.none)
+                    ForEach(providers) { provider in
+                        Text(provider.badge).tag(Optional(provider))
+                    }
+                }
+                .pickerStyle(.segmented).labelsHidden().controlSize(.small)
+            }
+            if accounts.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("暂无启用的订阅账号").font(.caption).foregroundStyle(.secondary)
                     Button("添加 GLM / Codex / MiniMax 账号") { openSettings() }.controlSize(.small)
                 }.padding(.vertical, 8)
             }
             if rings {
-                ForEach(Self.accountRows(module.displayedAccounts), id: \.first!.id) { row in
+                ForEach(rows, id: \.first?.id) { row in
                     if row.count == 2 {
                         ViewThatFits(in: .horizontal) {
                             HStack(alignment: .top, spacing: 8) {
                                 ForEach(row) { account in
-                                    accountCard(account, tile: true).frame(minWidth: 210, maxWidth: .infinity)
+                                    accountCard(account, tile: true).frame(minWidth: 210, idealWidth: 210, maxWidth: .infinity)
                                 }
                             }
                             VStack(spacing: 6) {
@@ -49,24 +66,59 @@ struct SubscriptionQuotaView: View {
                     }
                 }
             } else {
-                ForEach(module.displayedAccounts) { account in accountCard(account) }
+                ForEach(visible) { account in accountCard(account) }
             }
-            Text("图形与数字均为已用")
-                .font(.caption2).foregroundStyle(.secondary)
         }
         .opacity(reduceMotion || appeared ? 1 : 0)
         .animation(NotchMotion.unlessReducedMotion(NotchMotion.appear, reduceMotion), value: appeared)
-        .animation(NotchMotion.unlessReducedMotion(NotchMotion.crossfade, reduceMotion), value: module.displayedAccounts.map(\.id))
+        .animation(NotchMotion.unlessReducedMotion(NotchMotion.crossfade, reduceMotion), value: visible.map(\.id))
+        .onChange(of: providers) { services in
+            if let selectedProvider, services.count < 2 || !services.contains(selectedProvider) {
+                self.selectedProvider = nil
+            }
+        }
         .onAppear { appeared = true }
     }
 
-    /// 同服务账号按原顺序两两配对，服务组按首次出现顺序排列。
-    static func accountRows(_ accounts: [SubscriptionAccount]) -> [[SubscriptionAccount]] {
-        var providers: [SubscriptionProvider] = []
-        for account in accounts where !providers.contains(account.provider) { providers.append(account.provider) }
-        return providers.flatMap { provider in
+    static func providers(in accounts: [SubscriptionAccount]) -> [SubscriptionProvider] {
+        accounts.reduce(into: []) { result, account in
+            if !result.contains(account.provider) { result.append(account.provider) }
+        }
+    }
+
+    /// 筛选只影响面板。选中的服务被停用时立即回到全部，避免出现空列表。
+    static func accountRows(_ accounts: [SubscriptionAccount], selected: SubscriptionProvider? = nil) -> [[SubscriptionAccount]] {
+        let services = providers(in: accounts)
+        let visible = selected.flatMap { services.contains($0) ? [$0] : nil } ?? services
+        return visible.flatMap { provider in
             let group = accounts.filter { $0.provider == provider }
             return stride(from: 0, to: group.count, by: 2).map { Array(group[$0..<min($0 + 2, group.count)]) }
+        }
+    }
+
+    private func accountHeader(_ account: SubscriptionAccount, snapshot: SubscriptionQuotaSnapshot?,
+                               stale: Bool) -> some View {
+        let name = account.displayName(in: preferences.value.accounts, showsProvider: false)
+        let service = [account.provider.title, snapshot?.plan].compactMap { $0 }.joined(separator: " · ")
+        return HStack(spacing: 6) {
+            Text(account.provider.badge)
+                .font(.system(size: 10, weight: .semibold))
+                .padding(.horizontal, 5).padding(.vertical, 2)
+                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                .fixedSize().help(service)
+            Text(name)
+                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1).truncationMode(.middle).help(name)
+            Spacer(minLength: 0)
+            if module.refreshing.contains(account.id) {
+                ProgressView().controlSize(.mini)
+            } else if let snapshot {
+                let time = TimeFormat.string(snapshot.fetchedAt, style: .time)
+                Text(stale ? "上次成功 \(time)" : "\(time) 更新")
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundStyle(.secondary).fixedSize()
+                    .help(TimeFormat.string(snapshot.fetchedAt, style: .dateTime))
+            }
         }
     }
 
@@ -74,58 +126,28 @@ struct SubscriptionQuotaView: View {
         let snapshot = module.snapshots[account.id]
         let error = module.errors[account.id]
         let index = module.displayedAccounts.firstIndex { $0.id == account.id } ?? 0
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top) {
-                Text(account.displayName(in: module.displayedAccounts))
-                    .font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                    .help(account.displayName(in: module.displayedAccounts))
-                Text(account.provider.badge)
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
-                    .help([account.provider.title, snapshot?.plan?.capitalized].compactMap { $0 }.joined(separator: " · "))
-                Spacer(minLength: 4)
-                if let snapshot, !tile {
-                    Text(TimeFormat.string(snapshot.fetchedAt, style: .time))
-                        .font(.system(size: 9)).foregroundStyle(.secondary)
-                        .help(error == nil ? "最近更新时间" : "当前保留的是上次成功的数据")
-                }
-                if module.refreshing.contains(account.id) { ProgressView().controlSize(.mini) }
-
-            }
+        return VStack(alignment: .leading, spacing: compact ? 6 : 9) {
+            accountHeader(account, snapshot: snapshot, stale: error != nil)
             if let snapshot {
-                if rings {
-                    if account.provider == .glm {
-                        glmConcentricRings(snapshot.windows, tile: tile)
-                    } else if tile {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(snapshot.windows) { window in ring(window) }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        // Codex 保留独立圆环，更多窗口横向滚动。
-                        ScrollView(.horizontal, showsIndicators: true) {
-                            HStack(spacing: 8) {
-                                ForEach(snapshot.windows) { window in ring(window) }
-                            }.padding(.vertical, 3)
-                        }
-                    }
+                let windows = account.provider == .glm ? Self.orderedGLMWindows(snapshot.windows) : snapshot.windows
+                if !rings {
+                    ForEach(windows) { window in quotaRow(window) }
+                } else if account.provider == .glm {
+                    glmConcentricRings(windows, tile: tile)
                 } else {
-                    ForEach(snapshot.windows) { window in quotaRow(window) }
+                    independentRings(windows, tile: tile)
                 }
-
             } else if error == nil {
                 Text(module.refreshing.contains(account.id) ? "正在查询…" : "等待查询")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if tile, let snapshot {
-                Text(TimeFormat.string(snapshot.fetchedAt, style: .time))
-                    .font(.system(size: 9)).foregroundStyle(.secondary)
-                    .help(error == nil ? "最近更新时间" : "当前保留的是上次成功的数据")
-            }
             if let error {
-                Text(error.message(for: account.provider)).font(.caption).foregroundStyle(.secondary)
+                Label(error.message(for: account.provider), systemImage: "exclamationmark.triangle")
+                    .font(.caption).fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(compact ? 6 : 8)
+        .padding(compact ? 7 : 10)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(compact ? 0.025 : 0.05)))
         // 账号卡片依次入场：一张跟着一张铺开，而不是整列同时出现。
         .opacity(appeared ? 1 : 0)
@@ -148,8 +170,7 @@ struct SubscriptionQuotaView: View {
         }
     }
 
-    private func glmConcentricRings(_ windows: [SubscriptionQuotaWindow], tile: Bool) -> some View {
-        let ordered = Self.orderedGLMWindows(windows)
+    private func glmConcentricRings(_ ordered: [SubscriptionQuotaWindow], tile: Bool) -> some View {
         // 每组最多三层；服务新增额度时继续分组展示，不挤压内环或丢弃读数。
         return VStack(spacing: 10) {
             ForEach(Array(stride(from: 0, to: ordered.count, by: 3)), id: \.self) { start in
@@ -174,28 +195,14 @@ struct SubscriptionQuotaView: View {
                     .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(Array(group.enumerated()), id: \.element.id) { index, window in
-                            let reading = Self.reading(window)
-                            HStack(alignment: .top, spacing: 6) {
+                            HStack(alignment: .top, spacing: 5) {
                                 Text(group.count == 1 ? "环" : index == 0 ? "外" : index == group.count - 1 ? "内" : "中")
-                                    .font(.system(size: 9, weight: .medium))
+                                    .font(.system(size: 10, weight: .medium))
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 18, height: 18)
-                                    .background(Circle().stroke(Color.secondary.opacity(0.3), lineWidth: 1))
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack {
-                                        Text(window.title).font(.system(size: 10)).fixedSize(horizontal: false, vertical: true)
-                                        Spacer(minLength: 4)
-                                        ReadingText(text: reading)
-                                            .font(.system(size: 10).monospacedDigit())
-                                            .foregroundStyle(window.fraction >= 0.7 ? HeatScale.color(window.fraction) : .secondary)
-                                            .fixedSize()
-                                    }
-                                    resetText(window).font(.system(size: 9)).foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
+                                    .frame(width: 16, height: 16)
+                                    .accessibilityHidden(true)
+                                quotaDetails(window, showsBar: false)
                             }
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel("\(window.title)，已用 \(window.usedPercent.formatted())%，剩余 \(window.remainingPercent.formatted())%，\(window.resetDescription())")
                         }
                     }
                 }
@@ -203,79 +210,147 @@ struct SubscriptionQuotaView: View {
         }.padding(.vertical, 3)
     }
 
+    @ViewBuilder
     private func quotaRow(_ window: SubscriptionQuotaWindow) -> some View {
-        let reading = Self.reading(window)
-        return VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-                Text(window.title).font(.system(size: 10)).lineLimit(1)
-                    .frame(width: 68, alignment: .leading)
-                GeometryReader { proxy in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.primary.opacity(0.08))
-                        Capsule().fill(HeatScale.color(window.fraction))
-                            .frame(width: proxy.size.width * window.fraction)
-                    }
-                }.frame(height: 5)
-                    .animation(NotchMotion.unlessReducedMotion(NotchMotion.reading, reduceMotion), value: window.fraction)
-                ReadingText(text: reading)
-                    .font(.system(size: 10).monospacedDigit())
-                    .foregroundStyle(window.fraction >= 0.7 ? HeatScale.color(window.fraction) : .secondary)
-                    .frame(width: 104, alignment: .trailing)
+        if compact {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 7) {
+                    period(window).frame(width: 68, alignment: .leading)
+                    usageBar(window).frame(minWidth: 48)
+                    usedText(window)
+                    remainingText(window).frame(width: 52, alignment: .trailing)
+                    resetText(window).frame(width: 116, alignment: .trailing)
+                }
+                .accessibilityElement(children: .combine)
+                quotaDetails(window, showsBar: true)
             }
-            resetText(window).font(.system(size: 10)).foregroundStyle(.secondary)
+        } else {
+            quotaDetails(window, showsBar: true)
         }
-        .accessibilityLabel("\(window.title)，已用 \(window.usedPercent.formatted())%，剩余 \(window.remainingPercent.formatted())%，\(window.resetDescription())")
     }
 
-    /// "32% · 余 68%"：长条与同心圆明细共用的读数文案。
-    /// 先算成字符串再交给 `ReadingText`——把插值直接写进参数里，类型检查器会在
-    /// "字符串插值 + 修饰符链"上超时。普通 String 插值不支持 `specifier:`，所以用 String(format:)。
-    private static func reading(_ window: SubscriptionQuotaWindow) -> String {
-        String(format: "%.0f%% · 余 %.0f%%", window.usedPercent, window.remainingPercent)
+    /// 上行读已用，下行读重置与剩余。长条和同心圆共享相同的数字对齐方式。
+    private func quotaDetails(_ window: SubscriptionQuotaWindow, showsBar: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 7) {
+                if showsBar {
+                    period(window).frame(width: 68, alignment: .leading)
+                    usageBar(window)
+                } else {
+                    period(window)
+                    Spacer(minLength: 0)
+                }
+                usedText(window)
+            }
+            HStack(spacing: 3) {
+                resetText(window)
+                Spacer(minLength: 0)
+                remainingText(window)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func period(_ window: SubscriptionQuotaWindow) -> some View {
+        Text(window.periodLabel).font(.system(size: 11, weight: .medium))
+            .accessibilityLabel(window.title)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func usageBar(_ window: SubscriptionQuotaWindow) -> some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.08))
+                Capsule().fill(HeatScale.color(window.fraction))
+                    .frame(width: proxy.size.width * window.fraction)
+            }
+        }.frame(height: 5)
+            .animation(NotchMotion.unlessReducedMotion(NotchMotion.reading, reduceMotion), value: window.fraction)
+            .accessibilityHidden(true)
+    }
+
+    private func usedText(_ window: SubscriptionQuotaWindow) -> some View {
+        HStack(spacing: 4) {
+            Text("已用").font(.system(size: 10)).foregroundStyle(.secondary)
+            ReadingText(text: String(format: "%.0f%%", window.usedPercent))
+                .font(.system(size: compact ? 11 : 13, weight: .bold, design: .rounded))
+                .foregroundStyle(window.fraction >= 0.7 ? HeatScale.color(window.fraction) : .secondary)
+        }
+        .fixedSize()
+        .frame(minWidth: 64, alignment: .trailing)
+    }
+
+    private func remainingText(_ window: SubscriptionQuotaWindow) -> some View {
+        ReadingText(text: String(format: "剩余 %.0f%%", window.remainingPercent))
+            .font(.system(size: 10)).foregroundStyle(.secondary).fixedSize()
+    }
+
+    @ViewBuilder
+    private func independentRings(_ windows: [SubscriptionQuotaWindow], tile: Bool) -> some View {
+        let items = ForEach(windows) { window in ring(window) }
+        let column = VStack(alignment: .leading, spacing: 8) { items }
+        if tile {
+            column
+        } else if windows.count > 2 {
+            // 多模型窗口仍可横向浏览，避免一个账号占满整个面板。
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) { items }.padding(.vertical, 3)
+            }
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { items }
+                column
+            }
+        }
     }
 
     private func ring(_ window: SubscriptionQuotaWindow) -> some View {
         let used = String(format: "%.0f%%", window.usedPercent)
-        let remaining = String(format: "余 %.0f%%", window.remainingPercent)
-        // 重置行放在圆环下方（与长条/同心圆一致）：绝对时刻带完整年月日时分秒，
-        // 塞进圆环右侧的窄列会被截成"…"，换行又会在横向滚动容器里定不出高度。
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
-                ZStack {
-                    Circle().stroke(Color.primary.opacity(0.08), lineWidth: 4)
-                    if window.fraction > 0 {
-                        Circle().trim(from: 0, to: window.fraction)
-                            .stroke(HeatScale.color(window.fraction), style: StrokeStyle(lineWidth: 4, lineCap: .round))
-                            .rotationEffect(.degrees(-90))
-                    }
-                    ReadingText(text: used)
-                        .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
-                        .minimumScaleFactor(0.6).lineLimit(1).padding(3)
-                }.frame(width: 40, height: 40).padding(2)
-                    .animation(NotchMotion.unlessReducedMotion(NotchMotion.reading, reduceMotion), value: window.fraction)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(window.title).font(.system(size: 10)).lineLimit(1)
-                    ReadingText(text: remaining)
-                        .font(.system(size: 10).monospacedDigit()).foregroundStyle(.secondary)
+        return HStack(spacing: 9) {
+            ZStack {
+                Circle().stroke(Color.primary.opacity(0.08), lineWidth: 4)
+                if window.fraction > 0 {
+                    Circle().trim(from: 0, to: window.fraction)
+                        .stroke(HeatScale.color(window.fraction), style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
                 }
+                VStack(spacing: 0) {
+                    Text("已用").font(.system(size: 8)).foregroundStyle(.secondary)
+                    ReadingText(text: used)
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .minimumScaleFactor(0.6).lineLimit(1)
+                }.padding(3)
+            }.frame(width: 40, height: 40).padding(2)
+                .animation(NotchMotion.unlessReducedMotion(NotchMotion.reading, reduceMotion), value: window.fraction)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    period(window)
+                    remainingText(window)
+                }
+                resetText(window)
             }
-            resetText(window).font(.system(size: 9)).foregroundStyle(.secondary)
         }
-        .help(window.resetHelpDescription())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(window.title)，已用 \(window.usedPercent, specifier: "%.0f")%，剩余 \(window.remainingPercent, specifier: "%.0f")%，\(window.resetDescription())")
+        .frame(minWidth: 175, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
     private func openSettings() {
         NotificationCenter.default.post(name: AppModel.openSettingsRequest, object: module.id)
     }
 
-    /// 重置行为纯文字“还剩 X · 绝对时刻 重置”：窗口时长各行不一（5 小时 / 每周），
-    /// 时间进度条的刻度无法跨行统一，且暖色临近重置时会与用量条的“额度告警”语义冲突；
-    /// 剩余时长随时间流逝本地刷新（分钟粒度），不触发新的额度查询。
     private func resetText(_ window: SubscriptionQuotaWindow) -> some View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
-            ReadingText(text: window.resetDescription(now: context.date))
+            let help = window.resetHelpDescription(now: context.date)
+            HStack(spacing: 3) {
+                Image(systemName: "clock").foregroundStyle(.secondary)
+                ReadingText(text: window.resetDescription(now: context.date))
+                    .foregroundStyle((window.resetsAt ?? .distantPast) > context.date ? Color.primary : .secondary)
+            }
+            .font(.system(size: 10, weight: .medium))
+            .fixedSize(horizontal: false, vertical: true)
+            .help(help)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(help)
         }
     }
 }

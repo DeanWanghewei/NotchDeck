@@ -10,15 +10,17 @@ struct SubscriptionAccount: Codable, Equatable, Identifiable {
     var enabled = true
     var codexAuthStored = false
 
-    func displayName(in accounts: [Self]) -> String {
-        let name = alias.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !name.isEmpty { return name }
+    private var trimmedAlias: String { alias.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// 按设置中的全部同服务账号编号，避免停用一个账号后其余账号被重新命名。
+    func displayName(in accounts: [Self], showsProvider: Bool = true) -> String {
         let peers = accounts.filter { $0.provider == provider }
         let number = (peers.firstIndex { $0.id == id } ?? 0) + 1
-        return "\(provider.badge) 账号 \(number)"
+        let name = trimmedAlias
+        if name.isEmpty { return showsProvider ? "\(provider.badge) 账号 \(number)" : "账号 \(number)" }
+        let repeated = peers.contains { $0.id != id && $0.trimmedAlias == name }
+        return repeated ? "\(name) · \(number)" : name
     }
-
-
 }
 
 struct SubscriptionQuotaPreferences: Codable, Equatable {
