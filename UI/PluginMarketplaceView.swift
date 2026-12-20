@@ -7,22 +7,24 @@ struct PluginMarketplaceView: View {
     @State private var selectedID: String?
     @State private var filter: PluginInstallationState?
     @State private var query: String
+    @State private var showingUpdates: Bool
 
     init(marketplace: PluginMarketplace, settings: SettingsStore, selectedID: String? = nil,
-         initialFilter: PluginInstallationState? = nil, initialQuery: String = "",
+         initialFilter: PluginInstallationState? = nil, initialQuery: String = "", initialUpdates: Bool = false,
          openSettings: @escaping (String) -> Void) {
         self.marketplace = marketplace
         self.settings = settings
         self.openSettings = openSettings
         _selectedID = State(initialValue: selectedID)
         _filter = State(initialValue: initialFilter)
+        _showingUpdates = State(initialValue: initialUpdates)
         _query = State(initialValue: initialQuery)
     }
 
     var body: some View {
         VStack(spacing: 0) {
             header
-            if selectedID == nil { controls }
+            if selectedID == nil && !showingUpdates { controls }
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
@@ -34,16 +36,21 @@ struct PluginMarketplaceView: View {
                     if let id = selectedID, let entry = marketplace.listings.first(where: { $0.id == id }) {
                         PluginMarketplaceDetail(entry: entry, marketplace: marketplace,
                                                 settings: settings, openSettings: openSettings)
+                    } else if showingUpdates {
+                        PluginUpdateCenter(marketplace: marketplace) { selectedID = $0 }
                     } else {
                         listing
                     }
                 }
                 .padding(20).frame(maxWidth: 880, alignment: .leading).frame(maxWidth: .infinity)
             }
-            .id("\(selectedID ?? "")-\(filter?.rawValue ?? "")")
+            .id("\(selectedID ?? "")-\(filter?.rawValue ?? "")-\(showingUpdates)")
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear { marketplace.refreshIfStale() }
+        .onChange(of: marketplace.listings.map(\.id)) { ids in
+            if let selectedID, !ids.contains(selectedID) { self.selectedID = nil }
+        }
     }
 
     private var header: some View {
@@ -51,11 +58,17 @@ struct PluginMarketplaceView: View {
             HStack {
                 if selectedID != nil {
                     Button { selectedID = nil } label: {
-                        Label("插件市场", systemImage: "chevron.left")
+                        Label(showingUpdates ? "更新" : "插件市场", systemImage: "chevron.left")
                     }.buttonStyle(.plain).foregroundStyle(Color.accentColor)
                     Text("/ 插件详情").foregroundStyle(.secondary)
                 } else {
                     Text("插件市场").font(.title2.weight(.semibold))
+                    Spacer()
+                    Picker("市场视图", selection: $showingUpdates) {
+                        Text("浏览").tag(false)
+                        Text("更新  \(marketplace.updates.count)").tag(true)
+                    }
+                    .labelsHidden().pickerStyle(.segmented).frame(width: 184)
                 }
                 Spacer()
                 if marketplace.refreshing { ProgressView().controlSize(.small) }
@@ -67,12 +80,13 @@ struct PluginMarketplaceView: View {
                 Link("官方插件仓库 ↗", destination: PluginCatalog.repositoryURL)
                 Spacer()
                 if let date = marketplace.lastChecked {
-                    Text("上次检查 \(TimeFormat.string(date, style: .dateTime))")
+                    Text("\(marketplace.checkedThisSession ? "已检查" : "目录缓存")  \(TimeFormat.string(date, style: .dateTime))")
+                        .monospacedDigit()
                 } else {
                     Text("随应用提供的目录 · 离线可用")
                 }
             }.font(.caption).foregroundStyle(.secondary)
-        }.padding(24)
+        }.padding(.horizontal, 20).padding(.vertical, 18)
     }
 
     private var controls: some View {
@@ -92,13 +106,11 @@ struct PluginMarketplaceView: View {
                     Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("清除搜索")
                 }
-            }.padding(9).marketplaceCard()
-            HStack {
-                Text("已安装 = 已启用 · 已停用 = 保留配置")
-                Spacer()
+                Divider().frame(height: 14)
                 Text("\(marketplace.filteredListings(state: filter, query: query).count) 个插件")
-            }.font(.caption).foregroundStyle(.secondary)
-        }.padding(.horizontal, 24).padding(.bottom, 16)
+                    .font(.caption).foregroundStyle(.secondary).fixedSize()
+            }.padding(9).marketplaceCard()
+        }.padding(.horizontal, 20).padding(.bottom, 14)
     }
 
     private func filterButton(_ state: PluginInstallationState?, title: String, count: Int) -> some View {
@@ -120,28 +132,42 @@ struct PluginMarketplaceView: View {
 
     private var listing: some View {
         let entries = marketplace.filteredListings(state: filter, query: query)
+        let ready = Dictionary(uniqueKeysWithValues: marketplace.updates.filter(\.inApp).map { ($0.entry.id, $0) })
         return VStack(alignment: .leading, spacing: 8) {
             ForEach(entries) { entry in
-                Button { selectedID = entry.id } label: {
-                    HStack(spacing: 12) {
-                        PluginMarketplaceIcon(symbol: entry.systemImage, size: 36)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(entry.name).font(.headline).foregroundStyle(.primary)
-                            Text(entry.summary).font(.caption).foregroundStyle(.secondary)
-                                .lineLimit(1).help(entry.summary)
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                        VStack(alignment: .trailing, spacing: 5) {
-                            PluginStateBadge(state: marketplace.installationState(entry.id))
-                            if let note = updateNote(for: entry) {
-                                Text(note).font(.caption2).foregroundStyle(.secondary)
-                            }
-                        }.fixedSize()
-                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        Button { selectedID = entry.id } label: {
+                            HStack(spacing: 12) {
+                                PluginMarketplaceIcon(symbol: entry.systemImage, size: 38)
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack(spacing: 8) {
+                                        Text(entry.name).font(.headline).lineLimit(1).layoutPriority(1)
+                                        Text(entry.delivery).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                    Text(entry.summary).font(.caption).foregroundStyle(.secondary)
+                                        .lineLimit(1).help(entry.summary)
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                                VStack(alignment: .trailing, spacing: 4) {
+                                    PluginStateBadge(state: marketplace.installationState(entry.id))
+                                    if let note = updateNote(for: entry) {
+                                        Text(note).font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                }.fixedSize()
+                            }.contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("查看插件详情")
+                        quickAction(entry, update: ready[entry.id]).frame(minWidth: 64)
+                        Button { selectedID = entry.id } label: {
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                                .frame(width: 12, height: 28).contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityLabel("查看\(entry.name)详情")
                     }
-                    .padding(12).contentShape(Rectangle()).marketplaceCard()
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(entry.name)，\(marketplace.installationState(entry.id).rawValue)，\(updateNote(for: entry) ?? "")，查看详情")
+                    if case .failed(let message) = marketplace.transfers[entry.id] {
+                        Label(message, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.secondary)
+                    }
+                }.padding(12).marketplaceCard()
             }
             if entries.isEmpty {
                 VStack(spacing: 10) {
@@ -158,8 +184,12 @@ struct PluginMarketplaceView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(id).font(.headline)
                             Text("已安装 · 当前应用未提供此插件").font(.caption).foregroundStyle(.secondary)
+                            if let state = marketplace.transfers[id] { PluginTransferLabel(state: state) }
                         }
                         Spacer()
+                        if let version = marketplace.previousVersion(id) {
+                            Button("恢复 v\(version)") { marketplace.rollback(id) }
+                        }
                         Button("移除") { marketplace.remove(id) }
                     }.padding(12).marketplaceCard()
                 }
@@ -167,170 +197,51 @@ struct PluginMarketplaceView: View {
         }
     }
 
+    @ViewBuilder
+    private func quickAction(_ entry: PluginListing, update: PluginUpdate?) -> some View {
+        let id = entry.id
+        if marketplace.transfers[id]?.busy == true {
+            Button("取消") { marketplace.cancelUpdate(id) }
+        } else if !marketplace.isInstalled(id) {
+            if marketplace.installableListing(id) != nil {
+                Button("安装") { marketplace.install(id) }.buttonStyle(.borderedProminent)
+            } else {
+                Button("详情") { selectedID = id }
+            }
+        } else if let update {
+            Button(update.current == nil ? "修复" : "更新") { marketplace.update(update) }
+                .buttonStyle(.borderedProminent)
+        } else if marketplace.isEnabled(id) {
+            Button("设置") { openSettings(id) }
+        } else if marketplace.isRegistered(id) {
+            Button("启用") { marketplace.setEnabled(id, enabled: true) }
+        } else {
+            Button("详情") { selectedID = id }
+        }
+    }
+
     private func updateNote(for entry: PluginListing) -> String? {
-        var notes: [String] = []
-        if marketplace.hasNativeUpdate(for: entry) { notes.append("主程序有更新") }
+        if let state = marketplace.transfers[entry.id], state.busy { return state.message }
+        if marketplace.needsPackageUpdate(entry) {
+            if marketplace.requirement(for: entry) != nil { return "需升级应用" }
+            return marketplace.localVersion(entry.id) == nil ? "需要修复" : "可更新至 v\(entry.version)"
+        }
         if marketplace.isInstalled(entry.id),
-           case .updatable = marketplace.scriptState(for: entry.id) { notes.append("适配可更新") }
-        if !marketplace.isInstalled(entry.id), marketplace.installableListing(entry.id) == nil {
-            notes.append("需更新应用")
-        }
-        return notes.isEmpty ? nil : notes.joined(separator: " · ")
-    }
-
-}
-
-private struct PluginMarketplaceDetail: View {
-    let entry: PluginListing
-    @ObservedObject var marketplace: PluginMarketplace
-    @ObservedObject var settings: SettingsStore
-    let openSettings: (String) -> Void
-
-    private var installed: Bool { marketplace.isInstalled(entry.id) }
-    private var local: PluginListing? { marketplace.installableListing(entry.id) }
-    private var nativeUpdate: Bool { marketplace.hasNativeUpdate(for: entry) }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            HStack(alignment: .top, spacing: 14) {
-                PluginMarketplaceIcon(symbol: entry.systemImage)
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 12) {
-                        Text(entry.name).font(.title2.bold())
-                        PluginStateBadge(state: marketplace.installationState(entry.id))
-                    }
-                    Text(entry.summary).font(.callout).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text("作者：\(entry.author)").font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            actions
-            VStack(alignment: .leading, spacing: 12) {
-                Text("功能介绍").font(.headline)
-                if nativeUpdate {
-                    Text("以下介绍对应目录 v\(entry.version)，本机 v\(marketplace.localVersion(entry.id) ?? "—") 的功能以当前设置为准。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Text(entry.details).font(.callout).fixedSize(horizontal: false, vertical: true)
-                ForEach(Array(entry.capabilities.enumerated()), id: \.offset) { _, capability in
-                    Label(capability, systemImage: "checkmark")
-                        .font(.callout).fixedSize(horizontal: false, vertical: true)
-                }
-                HStack(spacing: 20) {
-                    Link("使用说明 ↗", destination: entry.documentationURL)
-                    Link("查看源码 ↗", destination: entry.sourceURL)
-                }.font(.callout).padding(.top, 4)
-            }
-            versionSection
-            if installed, entry.script != nil { scriptSection }
-            if installed {
-                Divider()
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("移除插件").font(.callout)
-                        Text("停止运行并保留配置，可随时重新添加。")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("移除") { marketplace.remove(entry.id) }
-                }
-            }
-        }
-    }
-
-    private var actions: some View {
-        HStack(spacing: 12) {
-            if installed {
-                if marketplace.isEnabled(entry.id) {
-                    Button(marketplace.hasSettings(entry.id) ? "打开设置" : "布局设置") { openSettings(entry.id) }
-                        .buttonStyle(.borderedProminent)
-                    Button("停用插件") { marketplace.setEnabled(entry.id, enabled: false) }
-                    Text("已启用").font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Button("启用插件") { marketplace.setEnabled(entry.id, enabled: true) }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(marketplace.localVersion(entry.id) == nil)
-                    Button(marketplace.hasSettings(entry.id) ? "打开设置" : "布局设置") { openSettings(entry.id) }
-                    Text("配置已保留").font(.caption).foregroundStyle(.secondary)
-                }
-            } else if let local {
-                Button(nativeUpdate ? "安装本机 v\(local.version)" : "安装插件") {
-                    if marketplace.install(entry.id) { openSettings(entry.id) }
-                }.buttonStyle(.borderedProminent)
-                Text("安装后启用，可随时停用").font(.caption).foregroundStyle(.secondary)
-            } else {
-                Label("需更新 NotchDeck 后安装", systemImage: "arrow.up.circle")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private var versionSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("插件版本").font(.headline)
-            HStack(spacing: 24) {
-                Text("本机：\(marketplace.localVersion(entry.id).map { "v\($0)" } ?? "未随附")")
-                if nativeUpdate || marketplace.localVersion(entry.id) == nil {
-                    Text("目录：v\(entry.version)")
-                } else {
-                    Text("已是最新版本").foregroundStyle(.secondary)
-                }
-            }.font(.callout).monospacedDigit()
-            if let requirement = marketplace.requirement(for: entry) {
-                Text("\(requirement)；当前为 \(marketplace.currentAppVersion)。")
-                    .font(.callout).fixedSize(horizontal: false, vertical: true)
-                Text("此版本随 NotchDeck 安装包交付。打开下载页，下载安装新版并替换“应用程序”中的 NotchDeck，再重新启动；已有插件配置会保留。若下载页尚无所需版本，请继续使用本机版本，等待正式发布。")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Link("打开 NotchDeck 下载页 ↗", destination: PluginCatalog.releasesURL)
-                    .buttonStyle(.borderedProminent)
-            } else {
-                Text(entry.script == nil
-                     ? "插件功能随 NotchDeck 更新。"
-                     : "插件功能随 NotchDeck 更新；GLM 解析适配可单独更新。")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-        }.padding(18).frame(maxWidth: .infinity, alignment: .leading).marketplaceCard()
-    }
-
-    private var scriptSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("GLM 解析适配").font(.headline)
-            Text("用于兼容 GLM 额度接口，在应用内安装或更新后立即生效，无需重启。它不会升级上方的插件功能版本。")
-                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            switch marketplace.scriptState(for: entry.id) {
-            case .none:
-                EmptyView()
-            case .notInstalled:
-                Text("当前使用应用内置解析；市场提供 v\(entry.script?.version ?? "—")。")
-                    .font(.callout)
-                scriptButton("安装解析适配")
-            case .installed(let version):
-                Label("已安装 v\(version) · 无需更新", systemImage: "checkmark.circle")
-                    .font(.callout)
-            case .updatable(let current, let available):
-                Text("已安装 v\(current) → 可更新至 v\(available)").font(.callout)
-                scriptButton("更新解析适配")
-            }
-            if marketplace.scriptPluginID == entry.id, let message = marketplace.scriptMessage {
-                Text(message).font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }.padding(18).frame(maxWidth: .infinity, alignment: .leading).marketplaceCard()
-    }
-
-    private func scriptButton(_ title: String) -> some View {
-        HStack(spacing: 10) {
-            Button(title) { marketplace.updateScript(for: entry.id) }
-                .buttonStyle(.borderedProminent).disabled(marketplace.updatingScript)
-            if marketplace.updatingScript && marketplace.scriptPluginID == entry.id {
-                ProgressView().controlSize(.small)
-                Text("正在下载并校验…").font(.caption).foregroundStyle(.secondary)
-            }
-        }
+           case .updatable = marketplace.scriptState(for: entry.id) { return "适配可更新" }
+        if marketplace.hasNativeUpdate(for: entry) { return "随应用升级" }
+        if !marketplace.isInstalled(entry.id), marketplace.installableListing(entry.id) == nil { return "需升级应用" }
+        return nil
     }
 }
 
-private struct PluginStateBadge: View {
+extension PluginListing {
+    var delivery: String {
+        if package != nil { return "独立卡片" }
+        return script != nil ? "原生组件 + 适配" : "原生组件"
+    }
+}
+
+struct PluginStateBadge: View {
     let state: PluginInstallationState
 
     private var symbol: String {
@@ -359,7 +270,7 @@ private struct PluginStateBadge: View {
     }
 }
 
-private struct PluginMarketplaceIcon: View {
+struct PluginMarketplaceIcon: View {
     let symbol: String
     var size: CGFloat = 48
     var body: some View {
@@ -369,7 +280,7 @@ private struct PluginMarketplaceIcon: View {
     }
 }
 
-private extension View {
+extension View {
     func marketplaceCard() -> some View {
         background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
             .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.primary.opacity(0.08)))

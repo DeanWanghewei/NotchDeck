@@ -37,7 +37,7 @@ final class NotchWindowController: NSObject {
     private var isConfigured = false
     private let presentation = PanelPresentation()
     private var subscriptions: Set<AnyCancellable> = []
-    private(set) var state: PanelState = .collapsed
+    @Published private(set) var state: PanelState = .collapsed
 
     /// 收起期间发生过 Space 切换 / 唤醒 / 换屏时置 true，下次展开置前前预先重提归属，
     /// 避免首次 orderFrontRegardless 落在旧 Space、白等 0.1s 异步恢复。

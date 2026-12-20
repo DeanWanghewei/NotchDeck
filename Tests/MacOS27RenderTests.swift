@@ -11,6 +11,20 @@ import XCTest
 /// 直接用 xctest 运行时传 `NOTCHDECK_RENDER_DIR=... xcrun xctest ...`。
 @MainActor
 final class MacOS27RenderTests: XCTestCase {
+    func testRenderCustomHeatmapWhenRequested() throws {
+        guard let directory = ProcessInfo.processInfo.environment["NOTCHDECK_RENDER_DIR"] else { return }
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        let history = (0..<CustomItemsModule.maxSampleCount).map { index in
+            CustomItemsModule.CustomHeatmapSample.value(Double(index % 101))
+        }
+        let chart = VStack(spacing: 18) {
+            CustomHeatmapView(values: [.value(0), .value(25), .value(50), .value(75), .value(100), .failure()])
+            CustomHeatmapView(values: history)
+            CustomHeatmapView(values: [.value(-1e308), .value(0), .value(1e308)])
+        }
+        try render(chart, name: "custom-heatmap", size: NSSize(width: 488, height: 174), directory: directory)
+    }
+
     func testRenderSystemMonitorWhenRequested() throws {
         guard let directory = ProcessInfo.processInfo.environment["NOTCHDECK_RENDER_DIR"] else { return }
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
@@ -19,10 +33,14 @@ final class MacOS27RenderTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = SettingsStore(defaults: defaults)
         let monitor = SystemMonitor(settings: settings)
+        try render(SystemMonitorView(monitor: monitor, settings: settings),
+                   name: "system-monitor-starting", size: NSSize(width: 520, height: 280), directory: directory)
+        // 差分结果在主队列发布，等待首个有效读数时不能阻塞它。
+        let ready = expectation(description: "CPU 差分完成")
+        let subscription = monitor.$stats.first { !$0.cpuCores.isEmpty }.sink { _ in ready.fulfill() }
         monitor.start()
         defer { monitor.stop() }
-        // 采样周期 1 秒，等两个周期拿到差分基线与磁盘/电池数据
-        Thread.sleep(forTimeInterval: 2.5)
+        withExtendedLifetime(subscription) { wait(for: [ready], timeout: 6) }
 
         try render(SystemMonitorView(monitor: monitor, settings: settings),
                    name: "system-monitor", size: NSSize(width: 520, height: 560), directory: directory)

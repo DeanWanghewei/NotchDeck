@@ -2,15 +2,23 @@ import Combine
 import CoreAudio
 import SwiftUI
 
+struct VolumeSnapshot: Equatable {
+    var volume: Double = 0
+    var muted = false
+    var canSetVolume = false
+    var canMute = false
+}
+
 /// 使用 CoreAudio 读写默认输出设备，不执行 AppleScript。
 final class VolumeModule: ObservableObject, NotchModule {
     static let descriptor = ModuleDescriptor(id: "volume", title: "音量", systemImage: "speaker.wave.2.fill",
         summary: "调节系统音量与静音", defaultConfig: ModuleConfig(enabled: true, pinned: true))
 
-    @Published private(set) var volume: Double = 0
-    @Published private(set) var muted = false
-    @Published private(set) var canSetVolume = false
-    @Published private(set) var canMute = false
+    @Published private var output = VolumeSnapshot()
+    var volume: Double { output.volume }
+    var muted: Bool { output.muted }
+    var canSetVolume: Bool { output.canSetVolume }
+    var canMute: Bool { output.canMute }
 
     private let queue = DispatchQueue(label: "com.notchdeck.volume", qos: .utility)
     private var pollTimer: Timer?
@@ -19,7 +27,7 @@ final class VolumeModule: ObservableObject, NotchModule {
     private var polling = false
     private var editing = false
 
-    deinit { pollTimer?.invalidate() }
+    deinit { stop() }
 
     func start() {
         guard pollTimer == nil else { return }
@@ -30,6 +38,7 @@ final class VolumeModule: ObservableObject, NotchModule {
     }
 
     func stop() {
+        guard pollTimer != nil else { return }
         revision += 1
         pollTimer?.invalidate()
         pollTimer = nil
@@ -48,7 +57,7 @@ final class VolumeModule: ObservableObject, NotchModule {
 
     func setVolume(_ value: Double, immediate: Bool) {
         guard canSetVolume, value.isFinite, pollTimer != nil else { return }
-        volume = min(100, max(0, value))
+        output.volume = min(100, max(0, value))
         revision += 1
         pendingWrite?.cancel()
         let desired = Float32(volume / 100)
@@ -66,7 +75,7 @@ final class VolumeModule: ObservableObject, NotchModule {
 
     func toggleMute() {
         guard canMute, pollTimer != nil else { return }
-        muted.toggle()
+        output.muted.toggle()
         revision += 1
         let desired = muted
         queue.async { [weak self] in
@@ -85,31 +94,27 @@ final class VolumeModule: ObservableObject, NotchModule {
                 guard let self else { return }
                 self.polling = false
                 guard self.pollTimer != nil, self.revision == version, !self.editing else { return }
-                self.volume = snapshot.volume
-                self.muted = snapshot.muted
-                self.canSetVolume = snapshot.canSetVolume
-                self.canMute = snapshot.canMute
+                self.apply(snapshot)
             }
         }
+    }
+
+    /// 通知会逐层转发到注册表，设备切换的多个属性合并成一次更新，兜底轮询无变化时静默。
+    func apply(_ snapshot: VolumeSnapshot) {
+        if output != snapshot { output = snapshot }
     }
 }
 
 private enum AudioOutput {
-    struct Snapshot {
-        var volume: Double = 0
-        var muted = false
-        var canSetVolume = false
-        var canMute = false
-    }
-
     // MARK: - 属性监听（即时反映媒体键/其他 App 的音量变化）
 
+    // 注册、切换与注销均在同一条串行队列。停用后仍可能收到已在途的设备切换回调。
     private static let listenerQueue = DispatchQueue(label: "com.notchdeck.volume.listener")
     private static var onChangeHandler: (() -> Void)?
-    private static var listenedDevice: AudioDeviceID?
-    private static var systemListenerInstalled = false
+    private static var listeners: [(AudioDeviceID, AudioObjectPropertyAddress)] = []
 
     private static let deviceChangedCallback: AudioObjectPropertyListenerBlock = { _, _ in
+        guard onChangeHandler != nil else { return }
         reinstallDeviceListeners()
         notifyChange()
     }
@@ -118,36 +123,39 @@ private enum AudioOutput {
     }
 
     private static func notifyChange() {
-        DispatchQueue.main.async { onChangeHandler?() }
+        guard let handler = onChangeHandler else { return }
+        DispatchQueue.main.async { handler() }
     }
 
-    /// 注册默认输出设备与设备切换的属性监听；返回是否至少注册了设备切换监听
-    static func installListeners(onChange: @escaping () -> Void) -> Bool {
-        onChangeHandler = onChange
-        guard !systemListenerInstalled else { return true }
-        var systemAddress = address(kAudioHardwarePropertyDefaultOutputDevice, scope: kAudioObjectPropertyScopeGlobal)
-        let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),
-                                                         &systemAddress, listenerQueue, deviceChangedCallback)
-        guard status == noErr else { return false }
-        systemListenerInstalled = true
-        reinstallDeviceListeners()
-        return true
+    static func installListeners(onChange: @escaping () -> Void) {
+        listenerQueue.async {
+            var systemAddress = address(kAudioHardwarePropertyDefaultOutputDevice, scope: kAudioObjectPropertyScopeGlobal)
+            // 注册失败时仍有两秒轮询兜底，不保存无效的回调。
+            guard AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),
+                &systemAddress, listenerQueue, deviceChangedCallback) == noErr else { return }
+            onChangeHandler = onChange
+            reinstallDeviceListeners()
+        }
     }
 
     static func removeListeners() {
-        if let device = listenedDevice {
-            for var property in deviceListenerAddresses(device) {
-                AudioObjectRemovePropertyListenerBlock(device, &property, listenerQueue, propertyChangedCallback)
-            }
-            listenedDevice = nil
-        }
-        if systemListenerInstalled {
+        listenerQueue.async {
+            guard onChangeHandler != nil else { return }
+            onChangeHandler = nil
+            removeDeviceListeners()
             var systemAddress = address(kAudioHardwarePropertyDefaultOutputDevice, scope: kAudioObjectPropertyScopeGlobal)
             AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),
                                                    &systemAddress, listenerQueue, deviceChangedCallback)
-            systemListenerInstalled = false
         }
-        onChangeHandler = nil
+    }
+
+    private static func removeDeviceListeners() {
+        // 拔出设备后无法再查询声道布局，按注册成功时的属性地址撤销。
+        for (device, address) in listeners {
+            var property = address
+            AudioObjectRemovePropertyListenerBlock(device, &property, listenerQueue, propertyChangedCallback)
+        }
+        listeners.removeAll()
     }
 
     private static func deviceListenerAddresses(_ device: AudioDeviceID) -> [AudioObjectPropertyAddress] {
@@ -161,20 +169,13 @@ private enum AudioOutput {
     }
 
     private static func reinstallDeviceListeners() {
-        if let old = listenedDevice {
-            for var property in deviceListenerAddresses(old) {
-                AudioObjectRemovePropertyListenerBlock(old, &property, listenerQueue, propertyChangedCallback)
-            }
-            listenedDevice = nil
-        }
+        removeDeviceListeners()
         guard let device = device() else { return }
-        var added = false
         for var property in deviceListenerAddresses(device) where AudioObjectHasProperty(device, &property) {
             if AudioObjectAddPropertyListenerBlock(device, &property, listenerQueue, propertyChangedCallback) == noErr {
-                added = true
+                listeners.append((device, property))
             }
         }
-        if added { listenedDevice = device }
     }
 
     // MARK: - 读取与设置
@@ -212,9 +213,9 @@ private enum AudioOutput {
         return []
     }
 
-    static func snapshot() -> Snapshot {
-        guard let device = device() else { return Snapshot() }
-        var snapshot = Snapshot()
+    static func snapshot() -> VolumeSnapshot {
+        guard let device = device() else { return VolumeSnapshot() }
+        var snapshot = VolumeSnapshot()
         let channels = volumeChannels(device)
         var values: [Double] = []
         for channel in channels {

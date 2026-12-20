@@ -82,14 +82,15 @@ struct UsageAreaChart: View {
     private var chart: some View {
         GeometryReader { proxy in
             let size = proxy.size
+            let line = linePath(in: size)
             ZStack {
-                areaPath(in: size)
+                areaPath(under: line, in: size)
                     .fill(LinearGradient(colors: [Color.accentColor.opacity(0.38),
                                                   Color.accentColor.opacity(0.02)],
                                          startPoint: .top, endPoint: .bottom))
-                linePath(in: size)
+                line
                     .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
-                if let last = samples.last, !samples.isEmpty {
+                if let last = samples.last {
                     Circle()
                         .fill(Color.accentColor)
                         .frame(width: 4, height: 4)
@@ -99,29 +100,22 @@ struct UsageAreaChart: View {
         }
     }
 
-    /// 样本映射为图表点（右侧为最新；x 相对样本序号均分）
-    private func chartPoints(in size: CGSize) -> [CGPoint] {
-        let values = samples.map { min(1, max(0, $0)) }
-        guard values.count > 1 else {
-            return [CGPoint(x: 0, y: size.height), CGPoint(x: size.width, y: size.height)]
-        }
-        let step = size.width / CGFloat(values.count - 1)
-        return values.enumerated().map { index, value in
-            CGPoint(x: CGFloat(index) * step, y: (1 - value) * size.height)
-        }
-    }
-
-    private func linePath(in size: CGSize) -> Path {
+    /// 折线与填充复用同一条路径。只有一个读数时只显示右端的点，避免画出一段虚假的 0% 历史。
+    func linePath(in size: CGSize) -> Path {
         var path = Path()
-        let points = chartPoints(in: size)
-        guard let first = points.first else { return path }
-        path.move(to: first)
-        points.dropFirst().forEach { path.addLine(to: $0) }
+        guard samples.count > 1 else { return path }
+        let step = size.width / CGFloat(samples.count - 1)
+        for (index, sample) in samples.enumerated() {
+            let point = CGPoint(x: CGFloat(index) * step, y: (1 - min(1, max(0, sample))) * size.height)
+            if index == 0 { path.move(to: point) }
+            else { path.addLine(to: point) }
+        }
         return path
     }
 
-    private func areaPath(in size: CGSize) -> Path {
-        var path = linePath(in: size)
+    private func areaPath(under line: Path, in size: CGSize) -> Path {
+        guard !line.isEmpty else { return line }
+        var path = line
         path.addLine(to: CGPoint(x: size.width, y: size.height))
         path.addLine(to: CGPoint(x: 0, y: size.height))
         path.closeSubpath()
@@ -129,8 +123,7 @@ struct UsageAreaChart: View {
     }
 
     private var currentText: String {
-        guard let last = samples.last else { return "--" }
-        return String(format: "%.0f%%", last * 100)
+        samples.last.map(ByteFormat.percent) ?? "采样中…"
     }
 }
 

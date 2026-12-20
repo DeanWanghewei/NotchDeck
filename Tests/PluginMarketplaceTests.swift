@@ -24,7 +24,14 @@ final class PluginMarketplaceTests: XCTestCase {
 
     func testBundledDirectoryMatchesTrustedFactoriesWithoutConstructingPlugins() throws {
         let catalog = try PluginCatalog.bundled()
-        XCTAssertEqual(Set(catalog.plugins.map(\.id)), Set(MarketplacePlugins.implementations.map { $0.descriptor.id }))
+        XCTAssertEqual(catalog.packageFormats, ["card-v1"])
+        for entry in catalog.plugins where entry.package != nil {
+            let data = try XCTUnwrap(PluginPackages.bundledData(for: entry))
+            XCTAssertEqual(PluginScriptStore.sha256Hex(data), entry.package?.sha256)
+            XCTAssertNoThrow(try CardPlugin.decode(data, id: entry.id, version: entry.version))
+        }
+        XCTAssertEqual(Set(catalog.plugins.filter { $0.package == nil }.map(\.id)),
+                       Set(MarketplacePlugins.implementations.map { $0.descriptor.id }))
         let definitions = MarketplacePlugins.implementations
         XCTAssertEqual(Set(definitions.map { $0.descriptor.id }).count, definitions.count)
         for implementation in definitions {
@@ -370,10 +377,13 @@ final class PluginMarketplaceTests: XCTestCase {
     }
 
     func testCorruptScriptIsRepairableInsteadOfReportedAsInstalled() throws {
-        let store = tempScriptStore()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = PluginScriptStore(root: root)
         let source = Data("var adapter = {};".utf8)
         try store.install(pluginID: "subscriptions", data: source,
-                          manifest: .init(version: "1.0.0", sha256: String(repeating: "a", count: 64), downloadedAt: Date()))
+                          manifest: .init(version: "1.0.0", sha256: PluginScriptStore.sha256Hex(source), downloadedAt: Date()))
+        try Data("broken".utf8).write(to: root.appendingPathComponent("subscriptions/adapter.js"))
         let market = makeMarket(scriptStore: store)
         XCTAssertEqual(market.scriptState(for: "subscriptions"), .notInstalled)
     }
@@ -608,6 +618,66 @@ final class PluginMarketplaceTests: XCTestCase {
         let fetchedAt: Date
     }
 
+    func testScriptTransportCompletesAfterReceivingDataOrNetworkError() throws {
+        let url = try XCTUnwrap(catalog.plugins[0].script.flatMap { URL(string: $0.url) })
+        let payload = Data("var adapter = {};".utf8)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MarketplaceURLProtocol.self]
+        defer { MarketplaceURLProtocol.response = nil }
+        // 走实际 URLSession 代理。直接注入 scriptFetch 无法发现代理方法签名写错导致的永不回调。
+        for expected: Result<Data, PluginScriptError> in [
+            .success(payload), .failure(.network), .failure(.http(404)), .failure(.tooLarge)
+        ] {
+            let finished = expectation(description: "脚本下载结束 \(expected)")
+            MarketplaceURLProtocol.response = { request in
+                XCTAssertEqual(request.url, url)
+                XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+                XCTAssertNil(request.value(forHTTPHeaderField: "Cookie"))
+                switch expected {
+                case .success(let data): return (200, data)
+                case .failure(.http(let status)): return (status, Data())
+                case .failure(.tooLarge): return (200, Data(repeating: 32, count: PluginScriptClient.maximumBytes + 1))
+                default: throw URLError(.timedOut)
+                }
+            }
+            let request = PluginScriptClient.fetch(url: url, configuration: configuration) { result in
+                XCTAssertEqual(result, expected)
+                finished.fulfill()
+            }
+            withExtendedLifetime(request) { wait(for: [finished], timeout: 2) }
+        }
+    }
+
+    @MainActor
+    func testRemovingPluginCancelsScriptDownloadAndDiscardsLateResultAfterReinstall() throws {
+        let store = tempScriptStore()
+        let data = Data("var adapter = {};".utf8)
+        let id = "subscriptions"
+        let script = try XCTUnwrap(catalog.plugins[0].script)
+        catalog.plugins[0].script = .init(url: script.url, sha256: PluginScriptStore.sha256Hex(data), version: script.version)
+        var pending: [PluginScriptCompletion] = []
+        var cancellations = 0
+        let market = makeMarket(scriptStore: store) { _, completion in
+            pending.append(completion)
+            return AnyCancellable { cancellations += 1 }
+        }
+        XCTAssertTrue(market.install(id))
+        XCTAssertTrue(market.updateScript(for: id))
+        XCTAssertTrue(market.remove(id))
+        XCTAssertEqual(cancellations, 1)
+        XCTAssertFalse(market.updatingScript)
+        XCTAssertTrue(market.install(id))
+        XCTAssertTrue(market.updateScript(for: id))
+        pending[0](.success(data))
+        settleMainQueue()
+        XCTAssertNil(store.installed(pluginID: id))
+        XCTAssertTrue(market.updatingScript)
+        try XCTUnwrap(pending.last)(.failure(.network))
+        settleMainQueue()
+        XCTAssertEqual(market.scriptMessage, PluginScriptError.network.message)
+        XCTAssertFalse(market.updatingScript)
+    }
+
     func testCatalogTransportUsesOnlyFixedGitHubURLAndRejectsHTTPAndOversizeResponses() throws {
         let payload = try JSONEncoder().encode(catalog)
         for (status, body, expected) in [(200, payload, Optional<PluginCatalogError>.none),
@@ -694,11 +764,17 @@ private final class CatalogFixtureFetcher {
 }
 
 private final class MarketplaceURLProtocol: URLProtocol {
-    static var response: ((URLRequest) -> (Int, Data))?
+    static var response: ((URLRequest) throws -> (Int, Data))?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        guard let (status, data) = Self.response?(request), let url = request.url else { return }
+        guard let handler = Self.response, let url = request.url else { return }
+        let (status, data): (Int, Data)
+        do { (status, data) = try handler(request) }
+        catch {
+            client?.urlProtocol(self, didFailWithError: error)
+            return
+        }
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)

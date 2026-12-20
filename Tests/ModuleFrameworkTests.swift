@@ -174,6 +174,42 @@ final class ModuleFrameworkTests: XCTestCase {
     }
 
     @MainActor
+    func testReplacingSameIDBeforeNextTurnStartsReplacementWhileExpanded() {
+        let original = FixtureComponent()
+        let replacement = FixtureComponent()
+        let app = AppModel(settings: settings, modules: [ModuleBox(original)])
+        defer { app.shutdown() }
+        app.isExpanded = true
+        XCTAssertTrue(app.registry.unregister(original.id))
+        XCTAssertTrue(app.registry.register(replacement))
+        settleMainQueue()
+        XCTAssertEqual(original.events, ["start", "expand", "collapse", "stop"])
+        XCTAssertEqual(replacement.events, ["start", "expand"])
+    }
+
+    @MainActor
+    func testSynchronousLossOfAvailabilityDuringStartStopsModule() {
+        let module = UnavailableOnStartComponent()
+        let app = AppModel(settings: settings, modules: [ModuleBox(module)])
+        defer { app.shutdown() }
+        settleMainQueue()
+        XCTAssertEqual(module.events, ["start", "stop"])
+        XCTAssertNil(app.activeTabID)
+    }
+
+    @MainActor
+    func testBurstOfModuleEventsChecksAvailabilityOnlyOnce() {
+        let module = CountingComponent()
+        let app = AppModel(settings: settings, modules: [ModuleBox(module)])
+        defer { app.shutdown() }
+        settleMainQueue()
+        let before = module.checks
+        for _ in 0..<50 { module.objectWillChange.send() }
+        settleMainQueue()
+        XCTAssertEqual(module.checks - before, 1)
+    }
+
+    @MainActor
     func testShutdownDiscardsQueuedSettingsChangesAndDoesNotRestartComponents() {
         let module = FixtureComponent()
         let app = AppModel(settings: settings, modules: [ModuleBox(module)])
@@ -287,4 +323,21 @@ private final class InvalidComponent: FixtureComponent {
 
 private final class SamplingComponent: FixtureComponent {
     @Published var reading = 0
+}
+
+private final class UnavailableOnStartComponent: FixtureComponent {
+    override func start() {
+        super.start()
+        isAvailable = false
+    }
+}
+
+private final class CountingComponent: ObservableObject, NotchModule {
+    static let descriptor = FixtureComponent.descriptor
+    let objectWillChange = ObservableObjectPublisher()
+    var checks = 0
+    var isAvailable: Bool { checks += 1; return true }
+    func start() {}
+    func stop() {}
+    func content() -> some View { EmptyView() }
 }

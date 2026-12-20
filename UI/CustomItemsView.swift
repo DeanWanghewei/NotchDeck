@@ -97,6 +97,7 @@ struct CustomItemsView: View {
 /// 右端为最新样本；失败样本（命令非 0 退出或超时）渲染为红色方格。
 /// 样本多到一行放不下时按顺序合并相邻样本（每格取该段最后一个样本），仍保持单行。
 struct CustomHeatmapView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let values: [CustomItemsModule.CustomHeatmapSample]
     /// 悬停提示展示的命令原始输出
     var rawText: String?
@@ -154,28 +155,40 @@ struct CustomHeatmapView: View {
     /// 与最低一档的绿色（0.22）和失败的红都区分得开，深浅两种面板上都看得见但抢不过样本。
     static let trackColor = Color.primary.opacity(0.07)
 
-    private var displayed: [CustomItemsModule.CustomHeatmapSample] { values }
+    /// 压缩方格只改变显示密度。色阶和摘要共享完整历史的统计，避免每格重新扫描数千个样本。
+    struct Statistics {
+        let range: ClosedRange<Double>?
+        let failures: Int
 
-    private var numericValues: [Double] {
-        displayed.compactMap(\.value)
-    }
-
-    private var range: (min: Double, max: Double)? {
-        guard let minimum = numericValues.min(), let maximum = numericValues.max() else { return nil }
-        return (minimum, maximum)
+        init(_ samples: [CustomItemsModule.CustomHeatmapSample]) {
+            var low = Double.infinity
+            var high = -Double.infinity
+            var failures = 0
+            for sample in samples {
+                guard let value = sample.value else {
+                    failures += 1
+                    continue
+                }
+                low = min(low, value)
+                high = max(high, value)
+            }
+            range = low <= high ? low...high : nil
+            self.failures = failures
+        }
     }
 
     var body: some View {
+        let stats = Statistics(values)
         VStack(alignment: .leading, spacing: 5) {
             GeometryReader { proxy in
-                let slots = Self.slots(from: displayed, capacity: Self.capacity(width: proxy.size.width))
+                let slots = Self.slots(from: values, capacity: Self.capacity(width: proxy.size.width))
                 let size = Self.cellSize(count: slots.count, width: proxy.size.width)
                 let track = Self.trailingTrackCount(samples: slots.count, cellSize: size, width: proxy.size.width)
                 let corner = min(2, size * 0.4)
                 HStack(alignment: .top, spacing: Self.cellSpacing) {
                     ForEach(Array(slots.enumerated()), id: \.offset) { _, sample in
                         RoundedRectangle(cornerRadius: corner, style: .continuous)
-                            .fill(color(for: sample))
+                            .fill(Self.color(for: sample, range: stats.range))
                             .frame(width: size, height: size)
                     }
                     ForEach(0..<track, id: \.self) { _ in
@@ -189,14 +202,12 @@ struct CustomHeatmapView: View {
             .frame(height: Self.maxCellSize)
             .help(helpText)
             HStack(spacing: 8) {
-                Text(summary)
+                Text(summary(stats))
                     .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(.tertiary)
                 Spacer()
                 HStack(spacing: 2) {
                     Text("低")
                         .font(.system(size: 8))
-                        .foregroundStyle(.tertiary)
                     ForEach(Self.levelOpacities, id: \.self) { opacity in
                         RoundedRectangle(cornerRadius: 1.5)
                             .fill(Color.green.opacity(opacity))
@@ -204,44 +215,48 @@ struct CustomHeatmapView: View {
                     }
                     Text("高")
                         .font(.system(size: 8))
-                        .foregroundStyle(.tertiary)
                     RoundedRectangle(cornerRadius: 1.5)
                         .fill(Self.failureColor)
                         .frame(width: 7, height: 7)
                     Text("失败")
                         .font(.system(size: 8))
-                        .foregroundStyle(.tertiary)
                 }
             }
+            .foregroundStyle(.secondary)
         }
-        .animation(NotchMotion.layout, value: values)
+        .animation(NotchMotion.unlessReducedMotion(NotchMotion.layout, reduceMotion), value: values)
     }
 
-    private func color(for sample: CustomItemsModule.CustomHeatmapSample) -> Color {
+    private static func color(for sample: CustomItemsModule.CustomHeatmapSample, range: ClosedRange<Double>?) -> Color {
         guard let value = sample.value, let range else { return Self.failureColor }
         return Color.green.opacity(
-            Self.levelOpacities[Self.levelIndex(for: value, minimum: range.min, maximum: range.max)])
+            levelOpacities[levelIndex(for: value, minimum: range.lowerBound, maximum: range.upperBound)])
     }
 
     /// 数值 → 色档：区间内线性分档，最小值取 0 档（最浅），最大值取最末档（最深）；
     /// 全部相等时取最深档。独立成纯函数以便测试方向不颠倒。
     static func levelIndex(for value: Double, minimum: Double, maximum: Double) -> Int {
-        guard maximum > minimum else { return levelOpacities.count - 1 }
-        let fraction = (value - minimum) / (maximum - minimum)
-        return min(levelOpacities.count - 1, max(0, Int(fraction * Double(levelOpacities.count - 1))))
+        let last = levelOpacities.count - 1
+        guard value.isFinite, minimum.isFinite, maximum.isFinite else { return 0 }
+        guard maximum > minimum, value < maximum else { return last }
+        guard value > minimum else { return 0 }
+        // 正负两端都可能是合法的有限数，但相减会溢出。只在溢出时等比缩小，保留极小数的精度。
+        let span = maximum - minimum
+        let fraction = span.isFinite ? (value - minimum) / span :
+            (value / 2 - minimum / 2) / (maximum / 2 - minimum / 2)
+        return Int(fraction * Double(last))
     }
 
-    private var summary: String {
+    private func summary(_ stats: Statistics) -> String {
         var parts: [String] = []
-        if let last = displayed.last {
+        if let last = values.last {
             parts.append(last.value.map { "最新 \(Self.format($0))" } ?? "最新 失败")
         }
-        if let range {
-            parts.append("高 \(Self.format(range.max))")
-            parts.append("低 \(Self.format(range.min))")
+        if let range = stats.range {
+            parts.append("高 \(Self.format(range.upperBound))")
+            parts.append("低 \(Self.format(range.lowerBound))")
         }
-        let failures = displayed.filter { $0.value == nil }.count
-        if failures > 0 { parts.append("失败 \(failures)") }
+        if stats.failures > 0 { parts.append("失败 \(stats.failures)") }
         return parts.joined(separator: " · ")
     }
 
@@ -260,6 +275,7 @@ struct CustomHeatmapView: View {
     /// 按量级选择小数位，秒级时延（如 0.023）与百分比 / 计数都能读
     static func format(_ value: Double) -> String {
         let magnitude = abs(value)
+        if magnitude >= 1e12 { return String(format: "%.4g", value) }
         if value == value.rounded(), magnitude < 1e9 { return String(Int(value)) }
         if magnitude >= 100 { return String(format: "%.0f", value) }
         if magnitude >= 10 { return String(format: "%.1f", value) }

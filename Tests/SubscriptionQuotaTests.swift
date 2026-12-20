@@ -404,6 +404,74 @@ final class SubscriptionQuotaTests: XCTestCase {
     }
 
     @MainActor
+    func testGLMScriptUpdateReplacesInFlightQueryWithoutRefreshingOtherServices() throws {
+        let suite = "com.notchdeck.quotas.reload.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = PluginScriptStore(root: root)
+        func install(_ source: String, version: String) throws {
+            let data = Data(source.utf8)
+            try store.install(pluginID: "subscriptions", data: data,
+                              manifest: .init(version: version, sha256: PluginScriptStore.sha256Hex(data), downloadedAt: Date()))
+        }
+        let source = try marketplaceScript()
+        try install(source, version: "1.0")
+        let secrets = QuotaTestSecrets()
+        let client = QuotaTestClient()
+        let module = SubscriptionQuotaModule(settings: SettingsStore(defaults: defaults), clients: client.clients,
+                                             secrets: secrets, scriptStore: store)
+        let glm = SubscriptionAccount(provider: .glm)
+        let mini = SubscriptionAccount(provider: .minimaxCN)
+        secrets.keys[glm.id] = "test-only-not-a-real-key"
+        secrets.minimaxKeys[mini.id] = "sk-cp-subscription-key"
+        module.preferences.update {
+            $0.accounts = [glm, mini, SubscriptionAccount(provider: .codex)]
+            $0.codexExecutable = "/usr/bin/true"
+        }
+        module.start()
+        defer { module.stop() }
+        let original = SubscriptionQuotaSnapshot.fixture(for: .glm)
+        client.glm[0].completion(.success(original))
+        settle()
+        module.refresh()
+        client.minimax[0].completion(.success(.fixture(for: .minimaxCN)))
+        client.codex[0].completion(.init(quota: .success(.fixture(for: .codex))))
+        settle()
+
+        let old = try XCTUnwrap(client.glm.last)
+        let oldAdapter = try XCTUnwrap(old.adapter)
+        try install(source.replacingOccurrences(of: "open.bigmodel.cn", with: "api.z.ai"), version: "2.0")
+        NotificationCenter.default.post(name: .pluginScriptDidUpdate, object: "subscriptions")
+        XCTAssertTrue(old.request.isCancelled)
+        XCTAssertEqual(client.glm.count, 3)
+        XCTAssertEqual(client.glm.last?.adapter?.url.host, "api.z.ai")
+        XCTAssertEqual(client.codex.count, 1)
+        XCTAssertEqual(client.minimax.count, 1)
+        // 取消时解析可能已在后台执行，迟到的降级提示和额度都不能污染新查询。
+        XCTAssertThrowsError(try oldAdapter.parse(Data("invalid".utf8)))
+        old.completion(.success(.init(plan: "旧结果", windows: original.windows, fetchedAt: original.fetchedAt)))
+        settle()
+        XCTAssertFalse(module.scriptDegraded)
+        XCTAssertEqual(module.refreshing, [glm.id])
+        XCTAssertEqual(module.snapshots[glm.id], original)
+        client.glm.last?.completion(.failure(.network))
+        settle()
+        XCTAssertEqual(module.errors[glm.id], .network)
+        XCTAssertEqual(module.snapshots[glm.id], original)
+
+        module.preferences.update { $0.glmScriptDisabled = true }
+        settle()
+        try install(source, version: "3.0")
+        NotificationCenter.default.post(name: .pluginScriptDidUpdate, object: "subscriptions")
+        XCTAssertEqual(module.scriptVersion, "3.0")
+        XCTAssertTrue(module.refreshing.isEmpty, "已停用脚本时只更新安装状态")
+    }
+
+    @MainActor
     func testModuleIgnoresCorruptedScriptAndQueriesWithBuiltinParser() throws {
         let suite = "com.notchdeck.quotas.corrupt.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -647,6 +715,35 @@ final class SubscriptionQuotaTests: XCTestCase {
     }
 
     @MainActor
+    func testPanelExpansionThrottlesEachAccountFromItsActualQuery() {
+        withFixture { settings, secrets, client in
+            var now = Date(timeIntervalSince1970: 1_800_000_000)
+            let module = SubscriptionQuotaModule(settings: settings, clients: client.clients, secrets: secrets, now: { now })
+            let first = SubscriptionAccount(provider: .glm)
+            secrets.keys[first.id] = "test-first-key"
+            module.preferences.update { $0.accounts = [first] }
+            module.start()
+            defer { module.stop() }
+            client.glm[0].completion(.failure(.network))
+            settle()
+            module.panelDidExpand()
+            XCTAssertEqual(client.count, 1, "首次查询即使失败也不应在展开面板时立刻重试")
+
+            now.addTimeInterval(30)
+            XCTAssertTrue(module.saveGLMAccount(SubscriptionAccount(provider: .glm), key: "test-second-key"))
+            client.glm.last?.completion(.success(.fixture(for: .glm)))
+            settle()
+            now.addTimeInterval(30)
+            module.panelDidExpand()
+            XCTAssertEqual(client.glm.map(\.key), ["test-first-key", "test-second-key", "test-first-key"])
+            client.glm.last?.completion(.success(.fixture(for: .glm)))
+            settle()
+            module.refresh()
+            XCTAssertEqual(client.count, 5, "手动刷新应覆盖所有启用账号")
+        }
+    }
+
+    @MainActor
     func testMultipleAccountsHaveIndependentQueriesAndBoundedConcurrency() {
         withFixture { settings, secrets, client in
             let module = SubscriptionQuotaModule(settings: settings, clients: client.clients, secrets: secrets)
@@ -752,6 +849,7 @@ final class SubscriptionQuotaTests: XCTestCase {
         withFixture { settings, secrets, client in
             let module = SubscriptionQuotaModule(settings: settings, clients: client.clients, secrets: secrets)
             module.preferences.update { $0.codexExecutable = "/usr/bin/true" }
+            module.start()
             let account = SubscriptionAccount(provider: .codex, alias: "工作")
             var saved: Bool?
             module.saveCodexAccount(account, authJSON: String(decoding: authData(), as: UTF8.self)) { saved = $0 }
@@ -765,7 +863,8 @@ final class SubscriptionQuotaTests: XCTestCase {
             XCTAssertEqual(saved, true)
             XCTAssertEqual(secrets.auth[account.id], authData())
             XCTAssertTrue(module.preferences.value.accounts[0].codexAuthStored)
-            module.start()
+            module.panelDidExpand()
+            XCTAssertEqual(client.codex.count, 1, "验证时已查到额度，立即展开面板不应再启动 CLI")
             module.stop()
             let restored = SubscriptionQuotaModule(settings: settings, clients: client.clients, secrets: secrets)
             restored.start()
@@ -799,6 +898,29 @@ final class SubscriptionQuotaTests: XCTestCase {
             XCTAssertTrue(client.codex[1].request.isCancelled)
             XCTAssertEqual(secrets.auth[account.id], authData())
             XCTAssertEqual(module.preferences.value.accounts, [account])
+        }
+    }
+
+    @MainActor
+    func testCodexPollingSkipsWritingUnchangedLogin() {
+        withFixture { settings, secrets, client in
+            let module = SubscriptionQuotaModule(settings: settings, clients: client.clients, secrets: secrets)
+            let account = SubscriptionAccount(provider: .codex, codexAuthStored: true)
+            secrets.auth[account.id] = authData()
+            module.preferences.update { $0.accounts = [account]; $0.codexExecutable = "/usr/bin/true" }
+            module.start()
+            defer { module.stop() }
+            secrets.failCodexSave = true
+            let snapshot = SubscriptionQuotaSnapshot.fixture(for: .codex)
+            client.codex[0].completion(CodexQuotaResult(quota: .success(snapshot), authJSON: authData()))
+            settle()
+            XCTAssertEqual(module.snapshots[account.id], snapshot)
+            XCTAssertNil(module.errors[account.id])
+
+            module.refresh()
+            client.codex[1].completion(CodexQuotaResult(quota: .success(snapshot), authJSON: authData("rotated-token")))
+            settle()
+            XCTAssertEqual(module.errors[account.id], .credentialStorage, "真正轮换后写入失败仍需上报")
         }
     }
 

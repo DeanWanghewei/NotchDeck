@@ -1,11 +1,11 @@
 import Foundation
 
-/// 目录只描述插件；可执行实现必须来自应用随附的 Swift 工厂。
-/// schemaVersion 2 起，条目可另声明一个适配脚本：脚本经 sha256 校验后下载，
-/// 运行在无 I/O 的 JavaScriptCore 沙箱（只能计算与解析，拿不到密钥明文），主机仍由宿主白名单约束。
+/// 目录可以引用独立的数据包或内置组件的适配脚本。原生代码和卡片渲染器始终由宿主提供。
 struct PluginCatalog: Codable, Equatable {
     let schemaVersion: Int
     var plugins: [PluginListing]
+    /// 正式应用随附的目录向发布工具声明宿主已支持的包格式。
+    var packageFormats: [String]? = nil
 
     static let repositoryURL = URL(string: "https://github.com/DeanWanghewei/NotchDeck-Plugins")!
     static let downloadURL = URL(string: "https://raw.githubusercontent.com/DeanWanghewei/NotchDeck-Plugins/main/catalog.json")!
@@ -24,9 +24,7 @@ struct PluginCatalog: Codable, Equatable {
         guard schemaVersion == 1 || schemaVersion == 2 else { throw PluginCatalogError.unsupportedSchema }
         var ids = Set<String>()
         guard plugins.count <= 100, plugins.allSatisfy({ entry in
-            !entry.id.isEmpty && entry.id.count <= 64 &&
-            entry.id.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 } &&
-            ids.insert(entry.id).inserted &&
+            Self.isValidID(entry.id) && ids.insert(entry.id).inserted &&
             !entry.name.isEmpty && entry.name.count <= 80 &&
             !entry.summary.isEmpty && entry.summary.count <= 300 &&
             !entry.details.isEmpty && entry.details.count <= 4000 &&
@@ -35,9 +33,25 @@ struct PluginCatalog: Codable, Equatable {
             PluginVersion(entry.version) != nil && PluginVersion(entry.minimumAppVersion) != nil &&
             entry.capabilities.count <= 12 && entry.capabilities.allSatisfy { !$0.isEmpty && $0.count <= 200 } &&
             Self.isRepositoryLink(entry.documentationURL) && Self.isRepositoryLink(entry.sourceURL) &&
-            entry.script.map(Self.isValidScriptSource) ?? true
+            Self.validNotes(entry.releaseNotes) &&
+            (entry.script.map { entry.id == "subscriptions" && Self.isValidScriptSource($0) } ?? true) &&
+            (entry.package == nil || (schemaVersion == 2 && entry.script == nil && entry.validPackageURL != nil))
         }) else { throw PluginCatalogError.invalidCatalog }
         return self
+    }
+
+    static func isValidID(_ id: String) -> Bool {
+        (1...64).contains(id.utf8.count) &&
+        id.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
+    }
+
+    private static func validNotes(_ notes: String?) -> Bool {
+        guard let notes else { return true }
+        return notes.count <= 1000 && !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    static func isDigest(_ hash: String) -> Bool {
+        hash.utf8.count == 64 && hash.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
     static func bundled() throws -> Self {
@@ -73,8 +87,7 @@ struct PluginCatalog: Codable, Equatable {
 
     static func isValidScriptSource(_ script: PluginScriptSource) -> Bool {
         guard let url = URL(string: script.url), isTrustedScriptURL(url),
-              script.sha256.utf8.count == 64,
-              script.sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              isDigest(script.sha256), validNotes(script.releaseNotes),
               PluginVersion(script.version) != nil else { return false }
         return true
     }
@@ -94,6 +107,23 @@ struct PluginListing: Codable, Equatable, Identifiable {
     var sourceURL: URL
     /// schemaVersion 2 的可选字段；v1 目录与未声明脚本的条目解码为 nil。
     var script: PluginScriptSource?
+    var package: PluginPackageSource? = nil
+    var releaseNotes: String? = nil
+
+    /// 下载位置由宿主按 id 和版本唯一推导，目录不能指定其他插件、可变别名或任意 URL。
+    var validPackageURL: URL? {
+        guard let package, package.format == "card-v1", PluginCatalog.isValidID(id),
+              PluginVersion(version) != nil, PluginCatalog.isDigest(package.sha256),
+              package.url == "https://raw.githubusercontent.com/DeanWanghewei/NotchDeck-Plugins/main/packages/\(id)/\(version)/plugin.json"
+        else { return nil }
+        return URL(string: package.url)
+    }
+}
+
+struct PluginPackageSource: Codable, Equatable {
+    let format: String
+    let url: String
+    let sha256: String
 }
 
 /// 市场适配脚本来源声明；version 独立于插件实现版本，仅用于脚本自身的更新比对。
@@ -101,6 +131,7 @@ struct PluginScriptSource: Codable, Equatable {
     let url: String
     let sha256: String
     let version: String
+    var releaseNotes: String? = nil
 }
 
 /// 当前目录使用纯数字版本，按分量比较，避免 1.10 被字符串排序判成旧版。

@@ -251,6 +251,29 @@ final class PanelVisibilityTests: XCTestCase {
         XCTAssertTrue(harness.app.isExpanded)
     }
 
+    @MainActor
+    func testMousePollingFollowsEnabledActionAndPanelState() {
+        let harness = WindowControllerHarness(reduceMotion: true)
+        defer { harness.release() }
+        let settings = harness.settings
+        let tracker = MouseTracker(settings: settings, controller: harness.controller, isInNotchHotZone: { _ in false })
+        settings.hoverEnabled = false
+        tracker.start()
+        XCTAssertFalse(tracker.isPolling)
+        harness.controller.expand()
+        XCTAssertTrue(tracker.isPolling)
+        settings.collapseEnabled = false
+        XCTAssertFalse(tracker.isPolling)
+        settings.hoverEnabled = true
+        XCTAssertFalse(tracker.isPolling)
+        harness.controller.collapse()
+        XCTAssertTrue(tracker.isPolling)
+        tracker.stop()
+        settings.hoverEnabled = false
+        settings.hoverEnabled = true
+        XCTAssertFalse(tracker.isPolling)
+    }
+
     func testMouseTrackerReexpandsDuringCollapsingAndRespectsKeyboardOpen() {
         let suite = "com.notchdeck.mousetracker.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -291,8 +314,8 @@ final class PanelVisibilityTests: XCTestCase {
         tracker.tick(now: t0.addingTimeInterval(0.81))
         XCTAssertEqual(collapses, 1)
 
-        // 完全收起后通过快捷键展开（鼠标始终在外部），不应被自动收起
-        state = .collapsed
+        // 不等完全收起就通过快捷键折返，上一轮进入面板的记录不能导致再度误收起。
+        XCTAssertEqual(state, .collapsing)
         tracker.tick(now: t0.addingTimeInterval(1.0))
         state = .expanded
         tracker.tick(now: t0.addingTimeInterval(1.1))

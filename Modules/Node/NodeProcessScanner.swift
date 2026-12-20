@@ -61,8 +61,6 @@ final class NodeProcessScanner: ObservableObject {
 
     private var timer: Timer?
     private var running = false
-    private var isScanning = false
-    private var generation = 0
     private var cancellation: Shell.Cancellation?
     private let scanQueue = DispatchQueue(label: "com.notchdeck.nodescanner", qos: .utility)
 
@@ -79,7 +77,6 @@ final class NodeProcessScanner: ObservableObject {
     func start() {
         guard !running else { return }
         running = true
-        generation += 1
         // 启动时只预热一次快照，不挂后台常驻轮询：进程列表无历史趋势，
         // 面板收起期间不应每 2 秒派生 lsof/ps 子进程；展开期间再开启实时轮询。
         scan()
@@ -87,7 +84,6 @@ final class NodeProcessScanner: ObservableObject {
 
     func stop() {
         running = false
-        generation += 1
         cancellation?.cancel()
         cancellation = nil
         stopPolling()
@@ -118,17 +114,16 @@ final class NodeProcessScanner: ObservableObject {
     }
 
     func scan() {
-        guard running, !isScanning else { return }
-        isScanning = true
-        let version = generation
+        guard running, cancellation == nil else { return }
         let token = Shell.Cancellation()
         cancellation = token
+        let runner = makeRunner(token: token)
         scanQueue.async { [weak self] in
-            guard let self else { return }
-            let result = Self.performScan(runner: self.makeRunner(token: token))
-            DispatchQueue.main.async {
-                self.isScanning = false
-                guard self.running, self.generation == version else { return }
+            let result = Self.performScan(runner: runner)
+            DispatchQueue.main.async { [weak self] in
+                // 停用时立即释放扫描名额；旧回调不能清掉重新启用后已排队的新令牌。
+                guard let self, self.cancellation === token else { return }
+                self.cancellation = nil
                 self.processes = result
             }
         }

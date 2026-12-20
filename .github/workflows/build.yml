@@ -106,6 +106,9 @@ jobs:
         run: |
           APP="build/ci/Build/Products/Release/NotchDeck.app"
           test -d "$APP" || { echo "未找到 $APP"; ls -R build/ci/Build/Products | head -20; exit 1; }
+          # 测试包和应用分别声明资源。还需核对最终产物，避免测试能安装、正式包却缺少离线文件。
+          cmp marketplace/bundled-catalog.json "$APP/Contents/Resources/bundled-catalog.json"
+          diff -r -x .DS_Store marketplace/packages "$APP/Contents/Resources/packages"
           # 发布包必须是通用二进制：最低系统版本 macOS 13 并没有排除 Intel Mac。架构缩水时构建照样
           # 成功、包照样能打出，只是 Intel 上打不开——v1.1.0 就这样发出去了（xcodegen 2.47.0 起
           # 生成的 scheme 默认只构建运行目标的架构）。这里硬性断言，不让它再静默通过。

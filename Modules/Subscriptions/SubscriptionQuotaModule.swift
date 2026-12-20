@@ -41,7 +41,8 @@ final class SubscriptionQuotaModule: ObservableObject, NotchModule {
     private var queryIDs: [String: UUID] = [:]
     private var pendingIDs: [String] = []
     private var timer: Timer?
-    private var lastAttempt = Date.distantPast
+    private let now: () -> Date
+    private var lastAttempt: [String: Date] = [:]
     private var appliedPreferences: SubscriptionQuotaPreferences?
     private var verificationRequest: SubscriptionQuotaRequest?
     private var verificationID: UUID?
@@ -50,9 +51,11 @@ final class SubscriptionQuotaModule: ObservableObject, NotchModule {
     init(settings: SettingsStore = .shared, clients: SubscriptionQuotaClients = .live,
          secrets: SubscriptionSecretStore = SubscriptionFileSecretStore(),
          scriptStore: PluginScriptStore = .shared,
-         notifications: AppNotificationSending = AppNotificationService.shared) {
+         notifications: AppNotificationSending = AppNotificationService.shared,
+         now: @escaping () -> Date = Date.init) {
         preferences = settings.modulePreferences(for: Self.descriptor.id, default: SubscriptionQuotaPreferences())
         self.notifications = notifications
+        self.now = now
         self.clients = clients
         self.secrets = secrets
         self.scriptStore = scriptStore
@@ -73,9 +76,13 @@ final class SubscriptionQuotaModule: ObservableObject, NotchModule {
         // 发帖方恒在主线程，queue: nil 同步回执；object 过滤在块内做（沙箱 String object 匹配不可靠）。
         scriptObserver = NotificationCenter.default.addObserver(
             forName: .pluginScriptDidUpdate, object: nil, queue: nil) { [weak self] note in
-            guard note.object as? String == Self.descriptor.id else { return }
-            self?.reloadScript()
-            self?.refresh()
+            guard let self, self.active, note.object as? String == Self.descriptor.id else { return }
+            self.reloadScript()
+            guard !self.preferences.value.glmScriptDisabled else { return }
+            for account in self.displayedAccounts where account.provider == .glm {
+                self.enqueue(account.id, replacingInFlight: true)
+            }
+            self.pumpQueries()
         }
         subscription = preferences.$value.dropFirst().receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.configure() }
@@ -106,7 +113,7 @@ final class SubscriptionQuotaModule: ObservableObject, NotchModule {
     }
 
     /// 组装脚本适配器；停用开关、脚本缺失或请求声明不合法（含主机不在白名单）都返回 nil 走内置。
-    private func makeGLMAdapter() -> GLMAdapterConfiguration? {
+    private func makeGLMAdapter(accountID: String, queryID: UUID) -> GLMAdapterConfiguration? {
         guard !preferences.value.glmScriptDisabled, let source = scriptSource else { return nil }
         guard let template = GLMScriptAdapter.request(from: source) else {
             if !scriptDegraded { scriptDegraded = true }
@@ -117,13 +124,18 @@ final class SubscriptionQuotaModule: ObservableObject, NotchModule {
             catch {
                 // 脚本失败不能挂掉组件：同一响应回退内置解析（认证失败等语义由内置解析再次判定），
                 // 成功则继续展示并在设置页提示已降级。
-                if let self { DispatchQueue.main.async { self.scriptDegraded = true } }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.queryIDs[accountID] == queryID,
+                          !self.preferences.value.glmScriptDisabled else { return }
+                    self.scriptDegraded = true
+                }
                 return try SubscriptionQuotaParser.glm(data)
             }
         }
     }
 
     private func invalidate(_ id: String) {
+        lastAttempt.removeValue(forKey: id)
         queryIDs.removeValue(forKey: id)
         requests.removeValue(forKey: id)?.cancel()
         pendingIDs.removeAll { $0 == id }
@@ -133,6 +145,7 @@ final class SubscriptionQuotaModule: ObservableObject, NotchModule {
     }
 
     private func reset() {
+        lastAttempt.removeAll()
         queryIDs.removeAll()
         requests.values.forEach { $0.cancel() }
         requests.removeAll()
@@ -161,14 +174,20 @@ final class SubscriptionQuotaModule: ObservableObject, NotchModule {
         }
         appliedPreferences = next
         if let (id, snapshot) = seed {
+            // Codex 验证已经查过额度，紧接着打开面板无需再启动 CLI。
+            lastAttempt[id] = now()
             snapshots[id] = snapshot
             notifyIfNeeded(accountID: id, snapshot: snapshot)
         }
-        if timer == nil {
+        let accounts = displayedAccounts
+        if accounts.isEmpty {
+            timer?.invalidate()
+            timer = nil
+        } else if timer == nil {
             timer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in self?.refresh() }
             timer?.tolerance = 20
         }
-        for account in displayedAccounts where snapshots[account.id] == nil && errors[account.id] == nil {
+        for account in accounts where snapshots[account.id] == nil && errors[account.id] == nil {
             enqueue(account.id)
         }
         if previous?.notificationsEnabled != next.notificationsEnabled || previous?.notificationThreshold != next.notificationThreshold {
@@ -183,7 +202,7 @@ final class SubscriptionQuotaModule: ObservableObject, NotchModule {
         let threshold = preferences.value.effectiveNotificationThreshold
         for window in snapshot.windows {
             // 过期快照不能当作新周期的用量，也不能因网络失败重复提醒。
-            guard window.resetsAt.map({ $0 > Date() }) ?? true else { continue }
+            guard window.resetsAt.map({ $0 > now() }) ?? true else { continue }
             let key = accountID + ":" + window.id
             guard alertGate.shouldNotify(key: key, value: window.usedPercent, threshold: Double(threshold), cycle: window.resetsAt) else { continue }
             notifications.send(AppNotification(id: "subscriptions." + key, title: "订阅额度提醒",
@@ -194,19 +213,29 @@ final class SubscriptionQuotaModule: ObservableObject, NotchModule {
     }
 
     func panelDidExpand() {
-        if Date().timeIntervalSince(lastAttempt) >= 60 { refresh() }
+        guard active else { return }
+        let cutoff = now().addingTimeInterval(-60)
+        for account in displayedAccounts where (lastAttempt[account.id] ?? .distantPast) <= cutoff {
+            enqueue(account.id)
+        }
+        pumpQueries()
     }
 
     func refresh() {
         guard active else { return }
-        lastAttempt = Date()
         displayedAccounts.forEach { enqueue($0.id) }
         pumpQueries()
     }
 
-    private func enqueue(_ id: String) {
-        guard !refreshing.contains(id) else { return }
-        refreshing.insert(id)
+    private func enqueue(_ id: String, replacingInFlight: Bool = false) {
+        if refreshing.contains(id) {
+            // 排队中的账号出队时自然拿到新脚本。仅替换已发出的请求，保留上次成功快照。
+            guard replacingInFlight, let request = requests.removeValue(forKey: id) else { return }
+            queryIDs.removeValue(forKey: id)
+            request.cancel()
+        } else {
+            refreshing.insert(id)
+        }
         pendingIDs.append(id)
     }
 
@@ -215,7 +244,12 @@ final class SubscriptionQuotaModule: ObservableObject, NotchModule {
         // 避免大量账号同时启动 CLI；排队中的账号仍可单独取消。
         while requests.count < 3, !pendingIDs.isEmpty {
             let id = pendingIDs.removeFirst()
-            guard let account = displayedAccounts.first(where: { $0.id == id }) else { refreshing.remove(id); continue }
+            guard let account = preferences.value.accounts.first(where: { $0.id == id && $0.enabled }) else {
+                refreshing.remove(id)
+                continue
+            }
+            // 首次查询、凭据变更和排队出队都从实际尝试开始计时，失败也要节流。
+            lastAttempt[id] = now()
             let queryID = UUID()
             queryIDs[id] = queryID
             requests[id] = SubscriptionQuotaRequest()
@@ -242,7 +276,7 @@ final class SubscriptionQuotaModule: ObservableObject, NotchModule {
                     guard let key = try secrets.readGLMKey(accountID: id), !key.isEmpty else {
                         completion(.failure(.missingKey)); continue
                     }
-                    requests[id] = clients.glm(key, makeGLMAdapter(), completion)
+                    requests[id] = clients.glm(key, makeGLMAdapter(accountID: id, queryID: queryID), completion)
                 case .codex:
                     guard let executable = CodexQuotaQuery.executable(override: preferences.value.codexExecutable) else {
                         completion(.failure(.missingCLI)); continue
@@ -258,7 +292,8 @@ final class SubscriptionQuotaModule: ObservableObject, NotchModule {
                         DispatchQueue.main.async {
                             guard let self, self.active, self.queryIDs[id] == queryID else { return }
                             do {
-                                if account.codexAuthStored, let data = response.authJSON {
+                                // CLI 每次都会返回登录文件，只有内容变更才需要重新加密并同步写盘。
+                                if case .saved(let original) = auth, let data = response.authJSON, data != original {
                                     try self.secrets.saveCodexAuth(data, accountID: id)
                                 }
                                 completion(response.quota)

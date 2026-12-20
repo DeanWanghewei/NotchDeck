@@ -1,4 +1,4 @@
-/// 插件的可信实现随应用发布，GitHub 目录只控制介绍与兼容版本。
+/// 原生组件由应用发布。独立卡片由市场校验后交给 CardPlugin，不能覆盖这些 id。
 enum MarketplacePlugins {
     /// 原固定组件首次登记为已添加，保持新安装与升级前的默认布局。
     static let standardImplementations: [PluginImplementation] = [

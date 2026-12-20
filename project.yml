@@ -20,6 +20,9 @@ targets:
       - path: Resources/Assets.xcassets
       - path: marketplace/bundled-catalog.json
         buildPhase: resources
+      - path: marketplace/packages
+        type: folder
+        buildPhase: resources
       # 实验性系统级正在播放：以原样目录拷入资源（含 80B 对齐的 framework 结构）
       - path: Resources/MediaRemoteAdapter.framework
         type: folder
@@ -30,7 +33,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.notchdeck.app
         PRODUCT_NAME: NotchDeck
-        MARKETING_VERSION: "1.1.3"
+        MARKETING_VERSION: "1.2.0"
         CURRENT_PROJECT_VERSION: "1"
         GENERATE_INFOPLIST_FILE: true
         INFOPLIST_KEY_LSUIElement: true
@@ -48,6 +51,9 @@ targets:
       - path: UI
       - path: Tests
       - path: marketplace/bundled-catalog.json
+        buildPhase: resources
+      - path: marketplace/packages
+        type: folder
         buildPhase: resources
       # 真实市场脚本进测试：脚本改动必须与解析测试同步，防止“脚本改了测试没跟”
       - path: marketplace/scripts/subscriptions-glm.js

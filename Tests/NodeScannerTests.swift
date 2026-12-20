@@ -171,6 +171,37 @@ final class NodeScannerTests: XCTestCase {
     }
 
     @MainActor
+    func testRestartWhilePreviousScanIsInFlightWarmsNewSnapshot() {
+        let started = expectation(description: "首轮扫描已开始")
+        let resume = DispatchSemaphore(value: 0)
+        let pid = getpid()
+        var port = 5431
+        let scanner = NodeProcessScanner(runner: { path, _ in
+            guard path == "/usr/sbin/lsof" else { return nil }
+            port += 1
+            if port == 5432 {
+                started.fulfill()
+                _ = resume.wait(timeout: .now() + 3)
+            }
+            return Shell.Result(output: "p\(pid)\ncfake-tool\nn*:\(port)\n",
+                                errorOutput: "", completion: .exited(0), outputTruncated: false)
+        })
+        let warmed = expectation(description: "重新启用后只发布新扫描的结果")
+        let subscription = scanner.$processes.dropFirst().sink { processes in
+            XCTAssertEqual(processes.map(\.port), [5433])
+            warmed.fulfill()
+        }
+        scanner.start()
+        defer { scanner.stop() }
+        wait(for: [started], timeout: 2)
+        scanner.stop()
+        scanner.start()
+        resume.signal()
+        wait(for: [warmed], timeout: 2)
+        withExtendedLifetime(subscription) {}
+    }
+
+    @MainActor
     func testScannerWarmsOnceWhileCollapsedAndPollsOnlyWhenPanelIsExpanded() {
         let pid = getpid()
         var lsofCalls = 0

@@ -1,6 +1,6 @@
 # NotchDeck 插件市场接入
 
-官方插件市场已独立到 [DeanWanghewei/NotchDeck-Plugins](https://github.com/DeanWanghewei/NotchDeck-Plugins)。该仓库管理公开目录、插件介绍、使用文档、版本化解析脚本与发布校验；Swift 原生实现继续在本仓库审查、编译和分发。
+官方插件市场已独立到 [DeanWanghewei/NotchDeck-Plugins](https://github.com/DeanWanghewei/NotchDeck-Plugins)。该仓库管理公开目录、清单、文档、独立卡片、版本化解析脚本与发布校验。Swift 原生实现继续在本仓库审查、编译和分发。
 
 ## 职责与文件
 
@@ -9,11 +9,25 @@
 | 独立仓库 `plugins/<id>/manifest.json` | 已发布插件的元数据源 |
 | 独立仓库 `catalog.json` | 从 manifest 生成的公开目录，新客户端固定读取 |
 | 独立仓库 `adapters/<id>/<version>/*.js` | 版本化脚本，禁止覆盖已有路径 |
+| 独立仓库 `packages/<id>/<version>/plugin.json` | 不可覆盖的独立卡片，内容与清单的 id 和版本一致 |
+| 独立仓库 `tools/plugin.py` | 创建、构建、生成新版本及 SHA-256 |
+| 本仓库 `scripts/preview-card.sh` | 用本地真实 SwiftUI 组件渲染独立仓库的卡片与设置 |
+| 本仓库 `marketplace/packages/` | 随应用分发的离线示例，保留版本目录结构 |
 | 本仓库 `Modules/MarketplacePlugins.swift` | 随应用编译的可信 Swift 工厂与版本 |
 | 本仓库 `marketplace/bundled-catalog.json` | 当前源码对应的离线目录，随应用打包 |
 | 本仓库 `marketplace/catalog.json`、`marketplace/scripts/` | 旧客户端兼容入口及脚本测试 fixture，保留原地址 |
 
 原固定的媒体、音量、应用、系统监控、进程监控、自定义、时钟与订阅额度共用市场管理。首次迁移保留启停状态、布局与配置，时钟默认停用；显式移除后重启不会自动恢复，重新添加时启用并沿用配置。
+
+## 独立包与更新流程
+
+按[卡片开发与预览指南](cards.md)创建新插件。公开索引保持 `schemaVersion: 2`，卡片条目声明 `package`，GLM 适配采用 `script`，两者互斥。卡片版本取条目版本，解析脚本用自己的版本。两种更新说明分别写入 `releaseNotes` 与 `script.releaseNotes`。
+
+1. 客户端启动复验已安装的本地包，按安装顺序还原模块。缓存失效或条目下架时，仍可离线使用有效的已安装包。
+2. 检查目录只刷新索引。客户端分别比较原生、独立卡片和脚本版本。新目录不能把原生 id 改成包或覆盖已知同版包的内容。
+3. 用户逐个选择更新或一次更新全部兼容项。下载串行进行，取消、移除或目录变化会使过期结果失效。单项失败保留现有版本并继续队列。
+4. 安装前核对来源、摘要和包格式。内容与清单在同一卷原子切换，保留最近一份可用旧版。独立卡片在原注册位置替换，停用状态、布局与偏好不变。回退会消耗该回退点，下一次升级重新建立。
+5. 卡片位于 `~/Library/Application Support/NotchDeck/Packages/<id>/`，适配脚本沿用 `Plugins/<id>/`。文件损坏时可修复，有备份时也可回退。确认移除卡片会清理本地两版文件，保留偏好。
 
 ## 添加与发布原生插件
 
@@ -35,9 +49,10 @@
 
 - 公开目录固定读取 `https://raw.githubusercontent.com/DeanWanghewei/NotchDeck-Plugins/main/catalog.json`；文档和源码链接仅允许官方主应用或插件仓库的 HTTPS 地址。
 - 新脚本仅允许独立仓库 `main/adapters/` 下的 JavaScript；为旧缓存保留主仓库 `main/marketplace/scripts/`。相似仓库名、路径穿越、编码路径、查询参数与外站均拒绝。
-- 下载拒绝重定向，256 KiB 上限，无 Cookie；脚本安装与加载双重 SHA-256 校验。路径白名单在下载层也检查，不能绕过目录直接请求外站。
+- 目录与脚本各限 256 KiB，卡片限 64 KiB，禁止重定向、Cookie 和凭据存储。独立包只接受官方独立仓库下与 id 及版本绑定的精确路径。脚本和卡片在安装与加载时都复验 SHA-256。摘要用于核对目录与内容一致性，发布信任来自官方仓库及其审查流程。
+- 卡片只允许宿主已实现的日期和时区读数。新增渲染器需随应用发布，在随附目录的 `packageFormats` 声明支持后，独立市场才能发布相应类型。
 - JavaScriptCore 沙箱无文件、网络与进程权限，只产出请求模板与解析结果；凭据由宿主在发送前替换，API 主机仍由宿主白名单约束。
-- 脚本仅在用户明确安装/更新时下载；解析失败回退内置 Swift，更新成功广播热加载。移除插件停止运行并保留配置、凭据和已安装脚本。
+- 脚本仅在用户明确安装/更新时下载；解析失败回退内置 Swift，更新成功广播热加载。移除插件会停止运行并取消未完成的下载，保留配置、凭据和已安装脚本。重新添加后会忽略前一次下载的迟到结果。
 - 应用启动不联网；打开市场页一小时内至多自动检查一次，失败保留目录，手动检查不受节流影响。
 
 ## 验证

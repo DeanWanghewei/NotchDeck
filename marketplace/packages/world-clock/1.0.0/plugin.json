@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "world-clock",
+  "version": "1.0.0",
+  "rows": [
+    { "label": "北京", "kind": "time", "timeZone": "Asia/Shanghai" },
+    { "label": "东京", "kind": "time", "timeZone": "Asia/Tokyo" },
+    { "label": "伦敦", "kind": "time", "timeZone": "Europe/London" },
+    { "label": "纽约", "kind": "time", "timeZone": "America/New_York" },
+    { "label": "洛杉矶", "kind": "time", "timeZone": "America/Los_Angeles" }
+  ]
+}

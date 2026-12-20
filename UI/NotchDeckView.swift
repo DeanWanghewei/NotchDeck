@@ -56,9 +56,11 @@ private struct PanelRoot: View {
     }
 
     private var card: some View {
-        let pinned = app.pinnedModules
-        let tabs = app.tabModules
-        let bottom = app.bottomModules
+        let modules = app.visibleModules
+        let pinned = modules[.top] ?? []
+        let tabs = modules[.tab] ?? []
+        let bottom = modules[.bottom] ?? []
+        let selected = tabs.first { $0.id == app.activeTabID } ?? tabs.first
 
         return VStack(spacing: 14) {
             ScrollView(.vertical) {
@@ -76,12 +78,16 @@ private struct PanelRoot: View {
                     }
 
                     // 下层：标签页区
-                    if tabs.count > 1 {
-                        ModuleTabBar(boxes: tabs, selection: tabSelection)
-                        tabContent(in: tabs)
-                            .id(selectedTabID(in: tabs))
-                    } else if tabs.count == 1 {
-                        tabs[0].content(in: app.presentationContext(for: tabs[0]))
+                    if let selected {
+                        if tabs.count > 1 {
+                            ModuleTabBar(boxes: tabs, selection: Binding(
+                                get: { selected.id }, set: { app.activeTabID = $0 }))
+                            selected.content(in: app.presentationContext(for: selected))
+                                .transition(reduceMotion ? .opacity : .tabSwitch)
+                                .id(selected.id)
+                        } else {
+                            selected.content(in: app.presentationContext(for: selected))
+                        }
                     }
 
                     ForEach(bottom) { box in
@@ -115,26 +121,6 @@ private struct PanelRoot: View {
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.secondary)
             Spacer()
-        }
-    }
-
-    private var tabSelection: Binding<String?> {
-        Binding(
-            get: {
-                app.tabModules.first(where: { $0.id == app.activeTabID })?.id ?? app.tabModules.first?.id
-            },
-            set: { app.activeTabID = $0 })
-    }
-
-    private func selectedTabID(in tabs: [ModuleBox]) -> String? {
-        tabs.first { $0.id == tabSelection.wrappedValue }?.id ?? tabs.first?.id
-    }
-
-    @ViewBuilder
-    private func tabContent(in tabs: [ModuleBox]) -> some View {
-        if let selected = tabs.first(where: { $0.id == selectedTabID(in: tabs) }) {
-            selected.content(in: app.presentationContext(for: selected))
-                .transition(reduceMotion ? .opacity : .tabSwitch)
         }
     }
 

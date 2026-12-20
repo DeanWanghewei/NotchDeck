@@ -23,8 +23,7 @@ struct SystemStats {
     var diskTotal: UInt64 = 0       // bytes
     /// 各挂载卷用量（根卷在前）
     var volumes: [VolumeUsage] = []
-    var networkUpload: Double = 0   // bytes/s
-    var networkDownload: Double = 0 // bytes/s
+    var networkRate: (up: Double, down: Double)? // bytes/s，尚无可比较的计数器时为空
     var swapUsed: UInt64 = 0        // bytes
     var swapTotal: UInt64 = 0       // bytes
     var battery: BatteryAndSwap.BatteryInfo?
@@ -70,6 +69,8 @@ final class SystemMonitor: ObservableObject {
 
     init(settings: SettingsStore = .shared) { self.settings = settings }
 
+    deinit { timer?.invalidate() }
+
     func start() {
         guard timer == nil else { return }
         generation += 1
@@ -79,9 +80,12 @@ final class SystemMonitor: ObservableObject {
     }
 
     func stop() {
+        guard timer != nil else { return }
         generation += 1
         timer?.invalidate()
         timer = nil
+        sampling = false
+        stats = SystemStats()
     }
 
     private func sample() {
@@ -92,8 +96,8 @@ final class SystemMonitor: ObservableObject {
             guard let self else { return }
             let value = self.sampler.sample()
             DispatchQueue.main.async {
-                self.sampling = false
                 guard self.timer != nil, self.generation == version else { return }
+                self.sampling = false
                 self.stats = value
             }
         }
@@ -108,6 +112,7 @@ private final class SystemSampler {
     func reset() {
         previousCoreTicks = nil
         networkSample = NetworkRateSample()
+        cpuHistory.removeAll(keepingCapacity: true)
     }
 
     func sample() -> SystemStats {
@@ -127,26 +132,26 @@ private final class SystemSampler {
         value.memoryTotal = ProcessInfo.processInfo.physicalMemory
         (value.diskUsed, value.diskTotal) = sampleDisk()
         value.volumes = sampleVolumes()
-        let rate = networkSample.update(Self.networkCounters(), at: ProcessInfo.processInfo.systemUptime)
-        (value.networkUpload, value.networkDownload) = (rate.up, rate.down)
+        value.networkRate = networkSample.update(Self.networkCounters(), at: ProcessInfo.processInfo.systemUptime)
         let swap = BatteryAndSwap.readSwap()
         value.swapUsed = swap.usedBytes
         value.swapTotal = swap.totalBytes
         value.battery = BatteryAndSwap.readBattery()
         value.thermalState = ProcessInfo.processInfo.thermalState
-        value.cpuHistory = Self.appendCpuHistory(value.cpuUsage, to: &cpuHistory)
+        // 首次采样只有差分基线，不向历史中写入虚假的 0%。
+        if !cpu.cores.isEmpty { Self.appendCpuHistory(value.cpuUsage, to: &cpuHistory) }
+        value.cpuHistory = cpuHistory
         return value
     }
 
     /// 近 15 分钟历史（900 个样本，超出即淘汰最旧）
     private var cpuHistory: [Double] = []
     private static let historyLimit = 900
-    static func appendCpuHistory(_ usage: Double, to history: inout [Double]) -> [Double] {
+    static func appendCpuHistory(_ usage: Double, to history: inout [Double]) {
         history.append(usage)
         if history.count > historyLimit {
             history.removeFirst(history.count - historyLimit)
         }
-        return history
     }
 
     // MARK: - CPU（host_processor_info 每核差分，iStat 同源）
@@ -162,14 +167,13 @@ private final class SystemSampler {
         let host = mach_host_self()
         defer { mach_port_deallocate(mach_task_self_, host) }
         guard host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &coreCount, &buffer, &infoCount) == KERN_SUCCESS,
-              let ticks = buffer, coreCount > 0 else { return (0, [], 0, 0) }
-        var current: [[UInt32]] = []
-        current.reserveCapacity(Int(coreCount))
-        for core in 0..<Int(coreCount) {
-            current.append((0..<4).map { UInt32(ticks[core * 4 + $0]) })
+              let ticks = buffer else { return (0, [], 0, 0) }
+        defer {
+            vm_deallocate(mach_task_self_, vm_address_t(Int(bitPattern: ticks)),
+                          vm_size_t(infoCount) * vm_size_t(MemoryLayout<integer_t>.size))
         }
-        vm_deallocate(mach_task_self_, vm_address_t(Int(bitPattern: ticks)),
-                      vm_size_t(infoCount) * vm_size_t(MemoryLayout<integer_t>.size))
+        let raw = UnsafeBufferPointer(start: ticks, count: Int(infoCount))
+        guard let current = CPUSample.ticks(raw, coreCount: Int(coreCount)) else { return (0, [], 0, 0) }
         defer { previousCoreTicks = current }
         guard let previous = previousCoreTicks,
               let result = CPUSample.coreUsage(previous: previous, current: current) else {
@@ -210,8 +214,8 @@ private final class SystemSampler {
         var volumes: [VolumeUsage] = []
         for url in urls {
             guard let values = try? url.resourceValues(forKeys: Set(keys)),
-                  let total = values.volumeTotalCapacity, total > 0 else { continue }
-            let free = max(0, values.volumeAvailableCapacity ?? 0)
+                  let total = values.volumeTotalCapacity, total > 0,
+                  let free = values.volumeAvailableCapacity, free >= 0 else { continue }
             volumes.append(VolumeUsage(name: values.volumeName ?? url.lastPathComponent,
                                        usedBytes: UInt64(max(0, total - free)),
                                        totalBytes: UInt64(total),
@@ -283,28 +287,34 @@ struct NetworkRateSample {
     private var previous: [UInt16: NetworkCounter] = [:]
     private var timestamp: TimeInterval?
 
-    mutating func update(_ counters: [UInt16: NetworkCounter], at now: TimeInterval) -> (up: Double, down: Double) {
+    mutating func update(_ counters: [UInt16: NetworkCounter], at now: TimeInterval) -> (up: Double, down: Double)? {
         defer { previous = counters; timestamp = now }
-        guard let timestamp, now > timestamp, now - timestamp <= 5 else { return (0, 0) }
+        guard let timestamp, now > timestamp, now - timestamp <= 5 else { return nil }
+        var hasBaseline = false
         var up = 0.0
         var down = 0.0
         for (id, current) in counters {
             guard let old = previous[id], current.inBytes >= old.inBytes,
                   current.outBytes >= old.outBytes else { continue }
+            hasBaseline = true
             down += Double(current.inBytes - old.inBytes) / (now - timestamp)
             up += Double(current.outBytes - old.outBytes) / (now - timestamp)
         }
-        return (up, down)
+        return hasBaseline ? (up, down) : nil
     }
 }
 
 enum CPUSample {
+    /// Mach 使用有符号 integer_t 传递无符号计数，越过 Int32.max 后须保留原始位模式。
+    static func ticks(_ raw: UnsafeBufferPointer<integer_t>, coreCount: Int) -> [[UInt32]]? {
+        guard coreCount > 0, raw.count / 4 == coreCount, raw.count.isMultiple(of: 4) else { return nil }
+        return stride(from: 0, to: raw.count, by: 4).map { start in
+            raw[start..<(start + 4)].map { UInt32(bitPattern: $0) }
+        }
+    }
+
     static func usage(previous: [UInt32], current: [UInt32]) -> Double {
-        guard previous.count == 4, current.count == 4 else { return 0 }
-        let deltas = zip(current, previous).map { UInt64($0 &- $1) }
-        let total = deltas.reduce(0, +)
-        guard total > 0 else { return 0 }
-        return 1 - Double(deltas[2]) / Double(total)
+        coreUsage(previous: [previous], current: [current])?.usage ?? 0
     }
 
     /// 每核 4-tick（user/system/idle/nice）差分：各核 busy + 全局占比（按 tick 加权，nice 计入用户态）。
@@ -319,12 +329,16 @@ enum CPUSample {
         var idleTicks: UInt64 = 0
         var totalTicks: UInt64 = 0
         for (prev, cur) in zip(previous, current) {
-            cores.append(usage(previous: prev, current: cur))
-            let deltas = zip(cur, prev).map { UInt64($0 &- $1) }
-            userTicks += deltas[0] + deltas[3]
-            systemTicks += deltas[1]
-            idleTicks += deltas[2]
-            totalTicks += deltas.reduce(0, +)
+            guard prev.count == 4, cur.count == 4 else { return nil }
+            let user = UInt64(cur[0] &- prev[0]) + UInt64(cur[3] &- prev[3])
+            let system = UInt64(cur[1] &- prev[1])
+            let idle = UInt64(cur[2] &- prev[2])
+            let total = user + system + idle
+            cores.append(total > 0 ? 1 - Double(idle) / Double(total) : 0)
+            userTicks += user
+            systemTicks += system
+            idleTicks += idle
+            totalTicks += total
         }
         guard totalTicks > 0 else { return nil }
         return (1 - Double(idleTicks) / Double(totalTicks), cores,

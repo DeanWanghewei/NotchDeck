@@ -116,6 +116,7 @@ final class CustomItemsNumberParsingTests: XCTestCase {
         XCTAssertEqual(CustomItemsModule.numbers(in: "1\n2\n3", limit: 10), [1, 2, 3])
         XCTAssertEqual(CustomItemsModule.numbers(in: "1 2\n3 4", limit: 10), [1, 2, 3, 4])
         XCTAssertEqual(CustomItemsModule.numbers(in: "a\n5\nb", limit: 10), [5])
+        XCTAssertEqual(CustomItemsModule.numbers(in: "1\r\n-2.5%\r\n3\r4\n5", limit: 10), [1, -2.5, 3, 4, 5])
     }
 
     /// 千分位逗号与分隔符逗号无法区分：1,234 会被切成 1 和 234。
@@ -217,6 +218,68 @@ final class CustomItemsPollingBehaviourTests: XCTestCase {
     }
 
     override func tearDown() { defaults.removePersistentDomain(forName: suite) }
+
+    @MainActor
+    func testPollingTimerFollowsDisplayChangesAndStopsWithLastHeatmap() {
+        let settings = SettingsStore(defaults: defaults)
+        var item = CustomItem(name: "可切换", command: "printf 7")
+        settings.customItems = [item]
+        let module = CustomItemsModule(settings: settings)
+        module.start()
+        defer { module.stop() }
+        XCTAssertFalse(module.isPolling)
+
+        for mode in [CustomItem.Display.heatmap, .text] {
+            let refreshed = expectation(description: "应用新的展示方式")
+            let subscription = module.$isRunning.dropFirst().first(where: { !$0 }).sink { _ in
+                refreshed.fulfill()
+            }
+            item.display = mode
+            settings.customItems = [item]
+            wait(for: [refreshed], timeout: 5)
+            withExtendedLifetime(subscription) {}
+            XCTAssertEqual(module.isPolling, mode == .heatmap)
+            XCTAssertEqual(module.samples[item.id]?.first?.value, mode == .heatmap ? 7 : nil)
+        }
+    }
+
+    @MainActor
+    func testExpansionDuringHeatmapPollRunsOnlyMissingTextCommands() {
+        checkExpansionDuringPoll(collapse: false)
+    }
+
+    @MainActor
+    func testCollapseDuringHeatmapPollCancelsPendingTextCommands() {
+        checkExpansionDuringPoll(collapse: true)
+    }
+
+    @MainActor
+    private func checkExpansionDuringPoll(collapse: Bool) {
+        let settings = SettingsStore(defaults: defaults)
+        let text = CustomItem(name: "文本", command: "printf fresh")
+        let heat = CustomItem(name: "热力图", command: "printf 42", display: .heatmap)
+        settings.customItems = [text, heat]
+        let module = CustomItemsModule(settings: settings, pollInterval: 0.3)
+        var cancellables = Set<AnyCancellable>()
+        // @Published 在赋值前发送；排到主队列下一轮，确保展开落在首轮探测与结果回调之间。
+        module.$isRunning.first(where: { $0 }).sink { _ in
+            DispatchQueue.main.async {
+                module.panelDidExpand()
+                module.panelDidExpand()
+                if collapse { module.panelDidCollapse() }
+            }
+        }.store(in: &cancellables)
+        let completed = expectation(description: "探测及展开请求处理完毕")
+        module.$isRunning.dropFirst().first(where: { !$0 }).sink { _ in
+            completed.fulfill()
+        }.store(in: &cancellables)
+        module.start()
+        defer { module.stop() }
+        wait(for: [completed], timeout: 5)
+        XCTAssertEqual(module.outputs[text.id], collapse ? nil : "fresh")
+        XCTAssertEqual(module.outputs[heat.id], "42")
+        XCTAssertEqual(module.samples[heat.id]?.map(\.value), [42])
+    }
 
     /// 轮询定时器不得重跑文本子项：间隔可以调到 10 秒，
     /// 若轮询带上文本命令，用户的一次网络请求会变成每 10 秒一次。

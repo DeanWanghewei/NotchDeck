@@ -112,9 +112,9 @@ struct SettingsView: View {
                 switch selectedPage ?? .modules {
                 case .modules: moduleSections
                 case .module(let id):
-                    if let box = settingsModules.first(where: { $0.id == id }), let makeSettings = box.makeSettings {
+                    if let box = app.orderedBoxes.first(where: { $0.id == id }) {
                         ModulePresentationSettingsView(box: box, settings: settings)
-                        makeSettings()
+                        if let makeSettings = box.makeSettings { makeSettings() }
                     }
                 case .general: generalSections
                 case .about: aboutSections

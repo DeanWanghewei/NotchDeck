@@ -1,6 +1,6 @@
 # 内置 Swift 组件接入
 
-目前的扩展方式是随 NotchDeck 一起编译的 Swift 组件。组件共享应用进程和权限边界；可选插件通过应用内插件市场添加与移除，目录由 GitHub 管理，代码随应用更新。完整组件参考是 `Modules/Clock/ClockModule.swift`、`UI/ClockView.swift` 和 `UI/Settings/ClockModuleSettingsView.swift`；市场插件参考 `Modules/Subscriptions/`。
+本文介绍随 NotchDeck 编译的 Swift 组件。仅需组合不同时区的时钟、日期和星期时，可直接创建[独立卡片包](../marketplace/cards.md)，无需增加 Swift 工厂。组件共享应用进程和权限边界；可选插件通过应用内插件市场添加与移除，目录由 GitHub 管理，代码随应用更新。完整组件参考是 `Modules/Clock/ClockModule.swift`、`UI/ClockView.swift` 和 `UI/Settings/ClockModuleSettingsView.swift`；市场插件参考 `Modules/Subscriptions/`。
 
 ## 接入位置
 
@@ -90,6 +90,8 @@ GitHub 目录用于介绍这些能力；运行时以应用随附插件的声明�
 - 只在主队列发布可观察状态；耗时采样、解析和命令放在后台执行。
 
 `panelDidExpand()` 和 `panelDidCollapse()` 默认为空实现，只派发给已启动组件。面板已展开时新启用的组件会先启动，再收到展开事件；展开期间停用组件时先收到收起事件，再停止。展开钩子适合刷新快照，不能每次重建采集器，也不能重叠执行未完成的命令。不要另订阅全局面板通知。
+
+同一独立卡片更新或回退时，宿主用原有的 `ModuleBox` 作为 `register(_:replacing:)` 的替换条件，停止旧实例并在原位置发布新实例。替换后按原有启停和面板状态执行生命周期。每个卡片实例的描述和偏好按包 id 隔离。
 
 `ModuleRegistry.unregister(_:)` 停止组件并断开事件转发，保留用户配置以便重新接入；`stopAll()` 用于应用退出。插件市场通过同一注册表管理添加与移除，安装列表独立持久化；移除不删除应用内的二进制代码。
 

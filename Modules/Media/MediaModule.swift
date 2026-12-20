@@ -13,12 +13,19 @@ struct MediaTrack: Decodable {
     var appName = ""
     var appBundleID: String?
     var artwork: NSImage?
+    var viaAdapter = false
 
     enum CodingKeys: String, CodingKey {
         case title, artist, album, isPlaying, elapsed, duration, artworkURL
     }
 
     var artworkKey: String { "\(appBundleID ?? "")|\(title)|\(artist)|\(album)|\(artworkURL)" }
+
+    /// 进度显示会换算成整数秒，超出可表示范围的媒体时长视为未知。
+    mutating func normalizeTimes() {
+        if !duration.isFinite || duration < 0 || duration >= Double(Int.max) { duration = 0 }
+        elapsed = elapsed.isFinite ? min(max(0, elapsed), duration) : 0
+    }
 }
 
 /// 每次只允许一个媒体查询，脚本在有超时的子进程中执行，状态只在主队列更新。
@@ -46,11 +53,10 @@ final class MediaModule: ObservableObject, NotchModule {
     private(set) var trackUpdatedAt = Date()
     /// 实验性系统级检测的运行状态：连续失败后置 false，定期自动重试
     @Published private(set) var experimentalAvailable = true
-    /// 当前曲目是否来自实验性系统级检测（决定控制指令的走向）
-    private(set) var trackViaAdapter = false
     private let settings: SettingsStore
     private let scriptQueue = DispatchQueue(label: "com.notchdeck.media", qos: .utility)
     private var pollTimer: Timer?
+    var isPolling: Bool { pollTimer != nil }
     private var settingsSubscriptions: Set<AnyCancellable> = []
     private var cancellation: Shell.Cancellation?
     private var artworkTask: URLSessionDataTask?
@@ -62,9 +68,10 @@ final class MediaModule: ObservableObject, NotchModule {
     /// 实验性：常驻事件流进程（stream --no-diff），曲目/进度变化即时推送
     private var streamProcess: Process?
     private var streamPipe: Pipe?
-    private var streamBuffer = Data()
+    private var streamCancellation: Shell.Cancellation?
     private var streamStartedAt = Date.distantPast
     private var streamRestartAttempts = 0
+    private var streamRetryAfter = Date.distantPast
 
     init(settings: SettingsStore = .shared) { self.settings = settings }
 
@@ -73,32 +80,17 @@ final class MediaModule: ObservableObject, NotchModule {
         cancellation?.cancel()
         artworkCancellation?.cancel()
         artworkTask?.cancel()
-        streamProcess?.terminationHandler = nil
-        streamProcess?.terminate()
+        stopStream()
     }
 
     func start() {
         guard !active else { return }
         active = true
-        settings.$mediaSources.dropFirst().receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.requestRefresh() }
+        settings.$mediaSources.combineLatest(settings.$experimentalNowPlaying)
+            .dropFirst().receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.configureSources() }
             .store(in: &settingsSubscriptions)
-        settings.$experimentalNowPlaying.dropFirst().receive(on: DispatchQueue.main)
-            .sink { [weak self] enabled in
-                guard let self else { return }
-                if enabled {
-                    self.startStreamIfNeeded()
-                } else {
-                    self.stopStream()
-                }
-                self.requestRefresh()
-            }
-            .store(in: &settingsSubscriptions)
-        if settings.experimentalNowPlaying { startStreamIfNeeded() }
-        refresh()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            self?.refresh()
-        }
+        configureSources()
     }
 
     func stop() {
@@ -113,7 +105,7 @@ final class MediaModule: ObservableObject, NotchModule {
 
     func content() -> some View { MediaView(module: self) }
     func settingsContent() -> some View { MediaModuleSettingsView(module: self, settings: settings) }
-    var noSourceConfigured: Bool { enabledSources.isEmpty }
+    var noSourceConfigured: Bool { settings.mediaSources.isEmpty || enabledSources.isEmpty }
     /// 实验性系统级检测是否处于开启状态（决定空态的呈现）
     var experimentalActive: Bool { settings.experimentalNowPlaying }
 
@@ -121,7 +113,17 @@ final class MediaModule: ObservableObject, NotchModule {
         Self.installedSources.filter { settings.mediaSources.contains($0.bundleID) }
     }
 
-    func requestRefresh() {
+    private func configureSources() {
+        guard active else { return }
+        // 手动源变化不影响已在推送的曲目。清空后可能一直等不到下一条事件。
+        if settings.experimentalNowPlaying, streamProcess != nil { return }
+        stopStream()
+        streamRestartAttempts = 0
+        streamRetryAfter = .distantPast
+        adapterFailures = 0
+        if !experimentalAvailable { experimentalAvailable = true }
+        pollTimer?.invalidate()
+        pollTimer = nil
         invalidateRefresh()
         track = nil
         refresh()
@@ -152,8 +154,9 @@ final class MediaModule: ObservableObject, NotchModule {
     private func send(_ command: String) {
         guard active else { return }
         // 实验性路径：当前曲目来自系统级检测时，控制指令同样经适配器发送
-        if trackViaAdapter {
+        if track?.viaAdapter == true {
             guard settings.experimentalNowPlaying, experimentalAvailable,
+                  let token = streamCancellation,
                   let paths = Self.adapterPaths else { return }
             let id: Int
             switch command {
@@ -161,11 +164,10 @@ final class MediaModule: ObservableObject, NotchModule {
             case "nextTrack": id = 4   // kMRNextTrack
             default: id = 5            // kMRPreviousTrack
             }
-            scriptQueue.async { [weak self] in
-                Shell.execute(paths.perl, arguments: [paths.script, paths.framework, "send", String(id)], timeout: 4)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                    self?.requestRefresh()
-                }
+            // 操作结果由事件流推送。命令完成时再清空曲目，会抹掉先到达的播放状态。
+            scriptQueue.async {
+                _ = Shell.execute(paths.perl, arguments: [paths.script, paths.framework, "send", String(id)],
+                                  timeout: 4, cancellation: token)
             }
             return
         }
@@ -188,27 +190,39 @@ final class MediaModule: ObservableObject, NotchModule {
         }
     }
 
-    func refresh() {
-        guard active, !refreshing else { return }
-        // 实验性系统级检测：事件流常驻时由流推送驱动，无需轮询
-        if settings.experimentalNowPlaying {
-            if streamProcess != nil { return }
-            if experimentalAvailable {
-                if startStreamIfNeeded() { return }
-            } else if Date().timeIntervalSince(lastAdapterFailure) > 60 {
+    private func refresh() {
+        guard active, !refreshing, streamProcess == nil else { return }
+        // 重试与手动源查询共用定时器，停用时可以一起取消；事件流运行期间不轮询。
+        if settings.experimentalNowPlaying, Date() >= streamRetryAfter {
+            if !experimentalAvailable {
                 experimentalAvailable = true
                 adapterFailures = 0
-                if startStreamIfNeeded() { return }
+                streamRestartAttempts = 0
+            }
+            if startStreamIfNeeded() {
+                pollTimer?.invalidate()
+                pollTimer = nil
+                invalidateRefresh()
+                if track != nil { track = nil }
+                return
             }
         }
+        guard settings.experimentalNowPlaying || !settings.mediaSources.isEmpty else { return }
+        if pollTimer == nil {
+            pollTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+                self?.refresh()
+            }
+        }
+        guard !settings.mediaSources.isEmpty else { return }
         // 不向未运行的应用发送事件，避免后台轮询启动应用或弹出授权。
-        let runningIDs = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
-        let candidates = enabledSources.filter { runningIDs.contains($0.bundleID) }
+        let candidates = enabledSources.filter {
+            !NSRunningApplication.runningApplications(withBundleIdentifier: $0.bundleID).isEmpty
+        }
         guard !candidates.isEmpty else {
-            track = nil
-            artworkKey = ""
-            artworkTask?.cancel()
-            artworkCancellation?.cancel()
+            if track != nil {
+                invalidateRefresh()
+                track = nil
+            }
             return
         }
         refreshing = true
@@ -238,10 +252,9 @@ final class MediaModule: ObservableObject, NotchModule {
                     self.trackUpdatedAt = sampledAt
                     self.track = chosen
                     self.loadArtwork(for: chosen)
-                } else {
+                } else if self.track != nil {
+                    self.invalidateRefresh()
                     self.track = nil
-                    self.artworkKey = ""
-                    self.artworkTask?.cancel()
                 }
             }
         }
@@ -250,7 +263,6 @@ final class MediaModule: ObservableObject, NotchModule {
     // MARK: - 实验性：系统级正在播放（mediaremote-adapter，BSD-3，见 Vendor/mediaremote-adapter）
 
     private var adapterFailures = 0
-    private var lastAdapterFailure = Date.distantPast
 
     /// 资源目录中的 perl 脚本与适配器框架（随 App 打包）
     static var adapterPaths: (perl: String, script: String, framework: String)? {
@@ -267,10 +279,8 @@ final class MediaModule: ObservableObject, NotchModule {
 
     /// 经系统 Perl（com.apple.perl5，mediaremoted 仅信任 com.apple.* 客户端）读取系统正在播放
     /// 启动常驻事件流（stream --no-diff）：曲目/进度变化即时推送 JSON 行；
-    /// 已在运行则直接返回 true；无法启动返回 false（调用方走失败处理）
-    @discardableResult
     private func startStreamIfNeeded() -> Bool {
-        guard streamProcess == nil, active else { return streamProcess != nil }
+        guard streamProcess == nil, active, settings.experimentalNowPlaying else { return false }
         guard let paths = Self.adapterPaths else {
             handleAdapterFailure()
             return false
@@ -282,93 +292,82 @@ final class MediaModule: ObservableObject, NotchModule {
         process.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
         process.standardOutput = pipe
-        streamBuffer = Data()
+        // 每条管道独占一个解析器。停用时只摘掉回调，主线程不触碰仍在解帧的缓存。
+        let decoder = MediaStreamDecoder()
         streamStartedAt = Date()
-        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        pipe.fileHandleForReading.readabilityHandler = { [weak self, weak process] handle in
             let data = handle.availableData
             if data.isEmpty {
                 handle.readabilityHandler = nil
                 return
             }
-            self?.consumeStreamData(data)
+            decoder.consume(data) { track in
+                DispatchQueue.main.async { [weak self, weak process] in
+                    guard let self, let process, self.streamProcess === process,
+                          self.active, self.settings.experimentalNowPlaying else { return }
+                    self.applyAdapterTrack(track)
+                }
+            }
         }
         process.terminationHandler = { [weak self] terminatedProcess in
             DispatchQueue.main.async {
                 guard let self, self.streamProcess === terminatedProcess else { return }
                 // 稳定运行 30 秒后重置重启计数
                 if Date().timeIntervalSince(self.streamStartedAt) > 30 { self.streamRestartAttempts = 0 }
-                self.streamProcess = nil
-                self.streamPipe = nil
-                self.streamBuffer = Data()
+                self.stopStream()
                 guard self.active, self.settings.experimentalNowPlaying else { return }
+                if self.track != nil { self.track = nil }
                 self.streamRestartAttempts += 1
                 if self.streamRestartAttempts <= 5 {
                     let delay = min(8.0, pow(2.0, Double(self.streamRestartAttempts)))
-                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                        self?.startStreamIfNeeded()
-                    }
+                    self.streamRetryAfter = Date().addingTimeInterval(delay)
                 } else {
                     self.experimentalAvailable = false
-                    self.lastAdapterFailure = Date()
+                    self.streamRetryAfter = Date().addingTimeInterval(60)
                 }
+                self.refresh()
             }
         }
         do {
             try process.run()
         } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
             handleAdapterFailure()
             return false
         }
         streamProcess = process
         streamPipe = pipe
+        streamCancellation = Shell.Cancellation()
         return true
     }
 
     private func stopStream() {
+        streamCancellation?.cancel()
+        streamCancellation = nil
         streamProcess?.terminationHandler = nil
         streamPipe?.fileHandleForReading.readabilityHandler = nil
-        streamProcess?.terminate()
+        if let streamProcess, streamProcess.isRunning { streamProcess.terminate() }
         streamProcess = nil
         streamPipe = nil
-        streamBuffer = Data()
-    }
-
-    /// 解析事件流行（按 \n 分帧），逐条派发主线程更新
-    private func consumeStreamData(_ data: Data) {
-        streamBuffer.append(data)
-        while let newline = streamBuffer.range(of: Data([0x0A])) {
-            let lineData = streamBuffer.subdata(in: streamBuffer.startIndex..<newline.lowerBound)
-            streamBuffer.removeSubrange(streamBuffer.startIndex...newline.lowerBound)
-            guard let json = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any],
-                  let payload = json["payload"] as? [String: Any] else { continue }
-            let track = Self.track(fromAdapterJSON: payload)
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.active, self.settings.experimentalNowPlaying else { return }
-                self.applyAdapterTrack(track)
-            }
-        }
     }
 
     /// 应用事件流推送的曲目状态（主线程）
     private func applyAdapterTrack(_ incoming: MediaTrack?) {
-        var chosen = incoming
-        if chosen != nil, chosen!.artworkKey == track?.artworkKey { chosen!.artwork = track?.artwork }
-        if chosen != nil, chosen!.appName.isEmpty { chosen!.appName = "正在播放" }
-        trackViaAdapter = chosen != nil
-        if chosen != nil {
-            trackUpdatedAt = Date()
-            track = chosen
-        } else {
+        guard var chosen = incoming else {
             track = nil
-            artworkKey = ""
-            artworkTask?.cancel()
+            return
         }
+        if chosen.artwork == nil, chosen.artworkKey == track?.artworkKey { chosen.artwork = track?.artwork }
+        if chosen.appName.isEmpty { chosen.appName = "正在播放" }
+        trackUpdatedAt = Date()
+        track = chosen
     }
 
     /// 适配器 JSON → MediaTrack；无播放（无标题）时返回 nil
     static func track(fromAdapterJSON json: [String: Any]) -> MediaTrack? {
         guard let title = json["title"] as? String, !title.isEmpty else { return nil }
         var track = MediaTrack()
+        track.viaAdapter = true
         track.title = title
         track.artist = json["artist"] as? String ?? ""
         track.album = json["album"] as? String ?? ""
@@ -378,10 +377,11 @@ final class MediaModule: ObservableObject, NotchModule {
             track.isPlaying = (json["playbackRate"] as? Double ?? 0) > 0
         }
         track.duration = json["duration"] as? Double ?? 0
-        track.elapsed = min(max(0, json["elapsedTime"] as? Double ?? 0), max(0, json["duration"] as? Double ?? .greatestFiniteMagnitude))
+        track.elapsed = json["elapsedTime"] as? Double ?? 0
+        track.normalizeTimes()
         track.appBundleID = json["bundleIdentifier"] as? String
-        if let pid = json["processIdentifier"] as? Int,
-           let running = NSRunningApplication(processIdentifier: pid_t(pid)),
+        if let raw = json["processIdentifier"] as? Int, let pid = pid_t(exactly: raw), pid > 0,
+           let running = NSRunningApplication(processIdentifier: pid),
            let name = running.localizedName {
             track.appName = name
         } else if let bundleID = track.appBundleID {
@@ -397,8 +397,10 @@ final class MediaModule: ObservableObject, NotchModule {
 
     private func handleAdapterFailure() {
         adapterFailures += 1
-        lastAdapterFailure = Date()
-        if adapterFailures >= 3 { experimentalAvailable = false }
+        if adapterFailures >= 3 {
+            experimentalAvailable = false
+            streamRetryAfter = Date().addingTimeInterval(60)
+        }
     }
 
     private func loadArtwork(for track: MediaTrack) {
@@ -445,6 +447,39 @@ final class MediaModule: ObservableObject, NotchModule {
     }
 }
 
+/// 只由同一根管道的读取回调访问。封面可能跨越多个数据块，单行超限后丢弃到换行为止。
+final class MediaStreamDecoder {
+    private let lineLimit: Int
+    private var line = Data()
+    private var discarding = false
+
+    init(lineLimit: Int = 8 * 1024 * 1024) { self.lineLimit = lineLimit }
+
+    func consume(_ data: Data, onTrack: (MediaTrack?) -> Void) {
+        var remaining = data[...]
+        while !remaining.isEmpty {
+            let end = remaining.firstIndex(of: 0x0A) ?? remaining.endIndex
+            let part = remaining[..<end]
+            if !discarding {
+                if line.count + part.count <= lineLimit {
+                    line.append(part)
+                } else {
+                    line = Data()
+                    discarding = true
+                }
+            }
+            guard end < remaining.endIndex else { return }
+            if !discarding, let json = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+               let payload = json["payload"] as? [String: Any] {
+                onTrack(MediaModule.track(fromAdapterJSON: payload))
+            }
+            line = Data()
+            discarding = false
+            remaining = remaining[(end + 1)...]
+        }
+    }
+}
+
 /// JSON 保留标题中的分隔符、引号和换行；Spotify 的 duration 单位为毫秒。
 enum Scripting {
     static func infoScript(for bundleID: String) -> String {
@@ -464,8 +499,7 @@ enum Scripting {
         guard var track = try? JSONDecoder().decode(MediaTrack.self, from: Data(raw.utf8)),
               !track.title.isEmpty, track.duration.isFinite, track.elapsed.isFinite else { return nil }
         if bundleID == "com.spotify.client" { track.duration /= 1000 }
-        track.duration = max(0, track.duration)
-        track.elapsed = min(max(0, track.elapsed), track.duration)
+        track.normalizeTimes()
         return track
     }
 

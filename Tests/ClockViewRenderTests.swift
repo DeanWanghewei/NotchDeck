@@ -63,8 +63,11 @@ final class ClockViewRenderTests: XCTestCase {
         let definition = PluginImplementation(descriptor: MarketplaceRenderModule.descriptor,
                                               version: catalog.plugins[0].version,
                                               makeModule: { _ in ModuleBox(MarketplaceRenderModule()) })
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("market-render-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = PluginScriptStore(root: root)
         let app = AppModel(settings: settings, modules: [], plugins: [definition], catalog: catalog,
-                           appVersion: catalog.plugins[0].minimumAppVersion, catalogFetch: { _ in
+                           appVersion: "1.2.0", scriptStore: store, catalogFetch: { _ in
             XCTFail("自渲染不应发起目录请求"); return AnyCancellable {}
         })
         defer { app.shutdown() }
@@ -83,9 +86,6 @@ final class ClockViewRenderTests: XCTestCase {
         old.plugins[0].minimumAppVersion = "0.22.0"
         let oldDefinition = PluginImplementation(descriptor: MarketplaceRenderModule.descriptor, version: "1.2.0",
                                                  makeModule: { _ in ModuleBox(MarketplaceRenderModule()) })
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("market-render-\(UUID())")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let store = PluginScriptStore(root: root)
         let source = Data("var adapter = {};".utf8)
         try store.install(pluginID: "subscriptions", data: source,
                           manifest: .init(version: "0.5.0", sha256: PluginScriptStore.sha256Hex(source), downloadedAt: Date()))
@@ -98,6 +98,9 @@ final class ClockViewRenderTests: XCTestCase {
                                         selectedID: "subscriptions", openSettings: { _ in }),
                    name: "market-detail-update", size: NSSize(width: 640, height: 1100), directory: directory)
         settings.updateConfig(for: "subscriptions") { $0.enabled = false }
+        try render(PluginMarketplaceView(marketplace: market, settings: settings,
+                                        initialUpdates: true, openSettings: { _ in }),
+                   name: "market-updates", size: NSSize(width: 640, height: 560), directory: directory)
         try render(PluginMarketplaceView(marketplace: market, settings: settings, openSettings: { _ in }),
                    name: "market-disabled-with-updates", size: NSSize(width: 640, height: 560), directory: directory)
         XCTAssertTrue(market.remove("subscriptions"))
@@ -114,12 +117,14 @@ final class ClockViewRenderTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = SettingsStore(defaults: defaults)
         let registry = ModuleRegistry()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("market-cards-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
         let market = PluginMarketplace(settings: settings, registry: registry,
                                        implementations: MarketplacePlugins.implementations,
-                                       appVersion: "99.0.0", fetch: { completion in
+                                       appVersion: "1.2.0", fetch: { completion in
             completion(.success(try! JSONEncoder().encode(PluginCatalog.bundled())))
             return AnyCancellable {}
-        })
+        }, packageStore: PluginScriptStore(root: root, kind: .package))
         defer { market.shutdown(); registry.stopAll() }
         try render(PluginMarketplaceView(marketplace: market, settings: settings, openSettings: { _ in }),
                    name: "standard-plugins", size: NSSize(width: 640, height: 700), directory: directory)
@@ -141,6 +146,9 @@ final class ClockViewRenderTests: XCTestCase {
         try render(PluginMarketplaceView(marketplace: market, settings: settings,
                                         selectedID: "system", openSettings: { _ in }),
                    name: "standard-system-removed", size: NSSize(width: 640, height: 700), directory: directory)
+        try render(PluginMarketplaceView(marketplace: market, settings: settings,
+                                        selectedID: "world-clock", openSettings: { _ in }),
+                   name: "market-card", size: NSSize(width: 640, height: 700), directory: directory)
     }
 
     private func render<V: View>(_ view: V, name: String, size: NSSize, directory: String,

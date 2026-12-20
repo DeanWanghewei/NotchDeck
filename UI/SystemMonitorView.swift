@@ -85,18 +85,22 @@ struct SystemMonitorView: View {
                             .help(batteryHelp(battery))
                     }
                     Spacer()
-                    Text("网络 \(ByteFormat.rate(stats.networkDownload)) ↓")
-                        .foregroundStyle(.green)
-                    Text("\(ByteFormat.rate(stats.networkUpload)) ↑")
-                        .foregroundStyle(.orange)
+                    if let rate = stats.networkRate {
+                        Text("网络 \(ByteFormat.rate(rate.down)) ↓")
+                            .foregroundStyle(.green)
+                        Text("\(ByteFormat.rate(rate.up)) ↑")
+                            .foregroundStyle(.orange)
+                    } else {
+                        Text("网络 —").foregroundStyle(.secondary)
+                    }
                 }
                 .font(.caption)
                 .monospacedDigit()
             } else {
                 HStack(spacing: 16) {
-                    Label(ByteFormat.rate(stats.networkDownload), systemImage: "arrow.down.circle.fill")
+                    Label(stats.networkRate.map { ByteFormat.rate($0.down) } ?? "—", systemImage: "arrow.down.circle.fill")
                         .foregroundStyle(.green)
-                    Label(ByteFormat.rate(stats.networkUpload), systemImage: "arrow.up.circle.fill")
+                    Label(stats.networkRate.map { ByteFormat.rate($0.up) } ?? "—", systemImage: "arrow.up.circle.fill")
                         .foregroundStyle(.orange)
                     Spacer()
                     Text("网络")
@@ -118,15 +122,15 @@ struct SystemMonitorView: View {
         VStack(spacing: 10) {
             HStack(spacing: 10) {
                 statCard(.cpu, label: "CPU",
-                         value: ByteFormat.percent(stats.cpuUsage),
+                         value: stats.cpuCores.isEmpty ? "采样中…" : ByteFormat.percent(stats.cpuUsage),
                          progress: stats.cpuUsage,
                          systemImage: "cpu")
                 statCard(.memory, label: "内存",
-                         value: ByteFormat.bytes(stats.memoryUsed),
+                         value: stats.memoryTotal > 0 ? ByteFormat.bytes(stats.memoryUsed) : "—",
                          progress: memoryProgress,
                          systemImage: "memorychip")
                 statCard(.disk, label: "磁盘",
-                         value: ByteFormat.bytes(stats.diskUsed),
+                         value: stats.diskTotal > 0 ? ByteFormat.bytes(stats.diskUsed) : "—",
                          progress: diskProgress,
                          systemImage: "internaldrive")
             }
@@ -287,7 +291,9 @@ private struct StatDetailView: View {
             header
             switch kind {
             case .cpu: cpuContent
-            case .memory: memoryContent
+            case .memory:
+                if stats.memoryTotal > 0 { memoryContent }
+                else { Text("内存采样中…").font(.caption2).foregroundStyle(.secondary) }
             case .disk: diskContent
             }
             footer
@@ -338,11 +344,11 @@ private struct StatDetailView: View {
     private var summary: String {
         switch kind {
         case .cpu:
+            guard !stats.cpuCores.isEmpty else { return "采样中…" }
             return "总体 \(ByteFormat.percent(stats.cpuUsage)) · \(stats.cpuCores.count) 核 · 负载 \(String(format: "%.2f", stats.loadAverage))"
         case .memory:
-            let percent = stats.memoryTotal > 0
-                ? ByteFormat.percent(Double(stats.memoryUsed) / Double(stats.memoryTotal))
-                : "--"
+            guard stats.memoryTotal > 0 else { return "—" }
+            let percent = ByteFormat.percent(Double(stats.memoryUsed) / Double(stats.memoryTotal))
             return "\(ByteFormat.bytes(stats.memoryUsed)) / \(ByteFormat.bytes(stats.memoryTotal))（\(percent)）"
         case .disk:
             return "\(stats.volumes.count) 个卷"
@@ -600,7 +606,7 @@ private struct StatCard: View {
                     Capsule().fill(Color.primary.opacity(0.12))
                     Capsule()
                         .fill(barStyle)
-                        .frame(width: max(3, proxy.size.width * min(1, max(0, progress))))
+                        .frame(width: proxy.size.width * min(1, max(0, progress)))
                 }
             }
             .frame(height: 4)

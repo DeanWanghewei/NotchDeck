@@ -44,8 +44,9 @@ final class CustomItemsModule: ObservableObject, NotchModule {
     private let queue = DispatchQueue(label: "com.notchdeck.custom", qos: .utility)
     private var cancellables: Set<AnyCancellable> = []
     private var pollTimer: Timer?
+    var isPolling: Bool { pollTimer?.isValid == true }
+    private var needsTextAfterPoll = false
     private var cancellation: Shell.Cancellation?
-    private var generation = 0
     private var active = false
     /// id → 生成当前历史序列的命令；命令变更后历史重新累积，避免混入旧数据
     private var sampleCommands: [String: String] = [:]
@@ -72,7 +73,12 @@ final class CustomItemsModule: ObservableObject, NotchModule {
         settings.$customItems
             .dropFirst()
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.refresh() }
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.removeObsoleteResults()
+                self.updatePolling()
+                self.refresh()
+            }
             .store(in: &cancellables)
         // 保留时长调整后立即裁剪已有样本，不必等下一轮命令执行
         settings.$heatmapRetentionHours
@@ -87,35 +93,35 @@ final class CustomItemsModule: ObservableObject, NotchModule {
             .sink { [weak self] value in
                 guard let self, self.active, self.injectedPollInterval == nil else { return }
                 self.pollInterval = CustomPollInterval.normalized(value)
-                self.startPolling()
+                self.updatePolling()
             }
             .store(in: &cancellables)
         if injectedPollInterval == nil {
             pollInterval = CustomPollInterval.normalized(settings.customPollInterval)
         }
-        startPolling()
+        updatePolling()
     }
 
-    /// 启动（或按新间隔重建）后台探测定时器
-    private func startPolling() {
+    private func updatePolling() {
+        let shouldPoll = active && pollInterval > 0 && settings.customItems.contains { $0.display == .heatmap }
+        if shouldPoll, isPolling, pollTimer?.timeInterval == pollInterval { return }
         pollTimer?.invalidate()
         pollTimer = nil
-        guard active, pollInterval > 0 else { return }
+        guard shouldPoll else { return }
         // 监控类热力图子项（如网络探测）在后台持续采样，面板关闭时趋势也能累积；
         // 文本子项不参与轮询，避免按间隔反复执行用户命令。
         pollTimer = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: true) { [weak self] _ in
-            guard let self, self.active, !self.isRunning,
-                  self.settings.customItems.contains(where: { $0.display == .heatmap }) else { return }
-            self.run(heatmapOnly: true)
+            guard let self, self.active, !self.isRunning else { return }
+            self.run(only: .heatmap)
         }
         pollTimer?.tolerance = pollInterval / 6
     }
 
     func stop() {
         active = false
-        generation += 1
         cancellation?.cancel()
         cancellation = nil
+        needsTextAfterPoll = false
         isRunning = false
         cancellables.removeAll()
         pollTimer?.invalidate()
@@ -130,40 +136,50 @@ final class CustomItemsModule: ObservableObject, NotchModule {
     func settingsContent() -> some View { CustomModuleSettingsView(settings: settings) }
 
     func panelDidExpand() {
-        // 面板在执行期间反复展开不重复执行同一批命令。
-        if !isRunning { refresh() }
+        // 展开与后台探测重叠时，只补跑本轮没采到的文本项，避免重复请求与热力图重复记点。
+        if isRunning {
+            needsTextAfterPoll = true
+        } else {
+            refresh()
+        }
+    }
+
+    func panelDidCollapse() {
+        needsTextAfterPoll = false
     }
 
     /// 面板展开 / 手动刷新 / 配置变更：执行全部子项（文本子项只有这时才跑）
     func refresh() {
-        run(heatmapOnly: false)
+        run()
     }
 
-    /// 执行一批命令
-    /// - Parameter heatmapOnly: 只探测热力图子项（后台轮询用），文本子项保持上次展开时的结果
-    private func run(heatmapOnly: Bool) {
-        guard active, settings.config(for: id).enabled else { return }
-        generation += 1
-        let currentGeneration = generation
-        cancellation?.cancel()
-        let token = Shell.Cancellation()
-        cancellation = token
-        let allItems = settings.customItems
-        // 后台轮询只跑热力图子项：文本命令（尤其是网络请求）不该按探测间隔被反复执行
-        let items = heatmapOnly ? allItems.filter { $0.display == .heatmap } : allItems
-        func stillPresent(_ id: String) -> Bool { allItems.contains { $0.id == id } }
-        outputs = outputs.filter { id, _ in stillPresent(id) }
+    /// 只在设置变动后清理已删除的子项，避免每轮探测都过滤整份历史。
+    private func removeObsoleteResults() {
+        let ids = Set(settings.customItems.map(\.id))
         // @Published 内容不变也会重新发布；过滤后无变化就不赋值，避免向订阅方重复推送同一序列
-        let keptSamples = samples.filter { id, _ in stillPresent(id) }
-        if keptSamples != samples { samples = keptSamples }
-        let keptUnparsed = unparsedHeatmapIDs.filter { stillPresent($0) }
+        let keptOutputs = outputs.filter { ids.contains($0.key) }
+        if keptOutputs.count != outputs.count { outputs = keptOutputs }
+        let keptSamples = samples.filter { ids.contains($0.key) }
+        if keptSamples.count != samples.count { samples = keptSamples }
+        let keptUnparsed = unparsedHeatmapIDs.intersection(ids)
         if keptUnparsed != unparsedHeatmapIDs { unparsedHeatmapIDs = keptUnparsed }
-        sampleCommands = sampleCommands.filter { id, _ in stillPresent(id) }
+        sampleCommands = sampleCommands.filter { ids.contains($0.key) }
+    }
+
+    private func run(only display: CustomItem.Display? = nil) {
+        guard active, settings.config(for: id).enabled else { return }
+        needsTextAfterPoll = false
+        cancellation?.cancel()
+        let allItems = settings.customItems
+        let items = display.map { mode in allItems.filter { $0.display == mode } } ?? allItems
         guard !items.isEmpty else {
+            cancellation = nil
             isRunning = false
             return
         }
-        isRunning = true
+        let token = Shell.Cancellation()
+        cancellation = token
+        if !isRunning { isRunning = true }
         queue.async { [weak self] in
             var results: [String: String] = [:]
             var parsed: [String: [Double]] = [:]
@@ -185,41 +201,44 @@ final class CustomItemsModule: ObservableObject, NotchModule {
                 }
             }
             DispatchQueue.main.async {
-                guard let self, self.active, self.generation == currentGeneration,
+                guard let self, self.cancellation === token,
                       self.settings.customItems == allItems else { return }
-                let now = Date()
-                if heatmapOnly {
-                    // 只覆盖本批子项的输出，保留文本子项上次展开时取到的结果
-                    var mergedOutputs = self.outputs
-                    for (id, value) in results { mergedOutputs[id] = value }
-                    self.outputs = mergedOutputs
-                } else {
-                    self.outputs = results
+                let outputs = display == nil ? results : self.outputs.merging(results) { _, new in new }
+                if outputs != self.outputs { self.outputs = outputs }
+                if display != .text {
+                    self.updateHeatmaps(items: items, parsed: parsed, failed: failed)
                 }
-                self.unparsedHeatmapIDs = Set(parsed.filter { $0.value.isEmpty }.keys)
-                var merged: [String: [CustomHeatmapSample]] = [:]
-                for (id, values) in parsed where !values.isEmpty {
-                    if values.count == 1 {
-                        merged[id] = self.accumulated(id: id, command: self.command(of: id, in: items),
-                                                      sample: .value(values[0], now))
-                    } else {
-                        merged[id] = values.map { CustomHeatmapSample.value($0, now) }
-                        // 整体替换的序列不带历史语义，清掉累积锚点
-                        self.sampleCommands[id] = nil
-                    }
+                if display == .heatmap, self.needsTextAfterPoll, allItems.contains(where: { $0.display == .text }) {
+                    self.run(only: .text)
+                    return
                 }
-                for id in failed {
-                    merged[id] = self.accumulated(id: id, command: self.command(of: id, in: items),
-                                                  sample: .failure(now))
-                }
-                // 只保留保留时长窗口内的样本
-                let cutoff = now.addingTimeInterval(-self.settings.heatmapRetentionHours * 3600)
-                self.samples = merged.mapValues { Self.trimmed($0, before: cutoff) }
                 self.isRunning = false
                 self.cancellation = nil
                 self.lastRefresh = Date()
             }
         }
+    }
+
+    private func updateHeatmaps(items: [CustomItem], parsed: [String: [Double]], failed: Set<String>) {
+        let now = Date()
+        let unparsed = Set(parsed.filter { $0.value.isEmpty }.keys)
+        if unparsed != unparsedHeatmapIDs { unparsedHeatmapIDs = unparsed }
+        var merged: [String: [CustomHeatmapSample]] = [:]
+        for item in items where item.display == .heatmap {
+            if failed.contains(item.id) {
+                merged[item.id] = accumulated(id: item.id, command: item.command, sample: .failure(now))
+            } else if let values = parsed[item.id], !values.isEmpty {
+                if values.count == 1 {
+                    merged[item.id] = accumulated(id: item.id, command: item.command, sample: .value(values[0], now))
+                } else {
+                    merged[item.id] = values.map { CustomHeatmapSample.value($0, now) }
+                    // 整体替换的序列不带历史语义，清掉累积锚点
+                    sampleCommands[item.id] = nil
+                }
+            }
+        }
+        let cutoff = now.addingTimeInterval(-settings.heatmapRetentionHours * 3600)
+        samples = merged.mapValues { Self.trimmed($0, before: cutoff) }
     }
 
     /// 丢弃早于 cutoff 的样本（保留时长窗口裁剪）
@@ -231,10 +250,6 @@ final class CustomItemsModule: ObservableObject, NotchModule {
         let cutoff = Date().addingTimeInterval(-settings.heatmapRetentionHours * 3600)
         let trimmed = samples.mapValues { Self.trimmed($0, before: cutoff) }
         if trimmed != samples { samples = trimmed }
-    }
-
-    private func command(of id: String, in items: [CustomItem]) -> String {
-        items.first { $0.id == id }?.command ?? ""
     }
 
     /// 追加一个样本并滚动截断；命令变更后从新序列重新开始
@@ -251,14 +266,11 @@ final class CustomItemsModule: ObservableObject, NotchModule {
 
     /// 从命令输出提取数值：token 以空白 / 逗号 / 分号分隔，支持 "42"、"3.14"、"45%" 等写法，
     /// 无法解析的 token 忽略；适配 `curl … | jq '.[]'` 之类脚本的纯数字输出。
-    /// 分隔符必须用独立的单字符字面量：同一字面量里 "\r\n" 相邻会合并为一个字素簇字符，
-    /// 导致集合里没有单独的换行 / 回车，按行输出的数字就切不开了。
-    private static let separators: Set<Character> = [" ", "\t", "\n", "\r", ",", ";"]
-
+    /// Swift 将 Windows 换行 CRLF 视为一个字符，按空白属性判断能同时兼容 CR、LF 与 CRLF。
     static func numbers(in output: String, limit: Int) -> [Double] {
         guard limit > 0 else { return [] }
         var values: [Double] = []
-        for token in output.split(whereSeparator: { separators.contains($0) }) {
+        for token in output.split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == ";" }) {
             var text = Substring(token)
             if text.hasSuffix("%") { text = text.dropLast() }
             guard let value = Double(text), value.isFinite else { continue }

@@ -71,8 +71,9 @@ final class ModuleBox: ObservableObject, Identifiable {
 
     private var cancellable: AnyCancellable?
 
-    init<M: NotchModule>(_ module: M) {
-        descriptor = M.descriptor
+    /// 同一个声明式渲染器可承载多个插件，布局与设置必须按各自的包 id 隔离。
+    init<M: NotchModule>(_ module: M, descriptor: ModuleDescriptor? = nil) {
+        self.descriptor = descriptor ?? M.descriptor
         isAvailable = { [weak module] in module?.isAvailable ?? false }
         unavailableReason = { [weak module] in module?.unavailableReason }
         start = { module.start() }
@@ -120,13 +121,19 @@ final class ModuleRegistry: ObservableObject {
     }
 
     @discardableResult
-    func register(_ box: ModuleBox) -> Bool {
+    func register(_ box: ModuleBox, replacing previous: ModuleBox? = nil) -> Bool {
         guard !box.id.isEmpty, box.id == box.id.trimmingCharacters(in: .whitespacesAndNewlines),
               box.descriptor.presentation.isValid,
-              !boxes.contains(where: { $0.id == box.id }) else { return false }
+              boxes.first(where: { $0.id == box.id }) === previous else { return false }
+        // 只允许所有者替换手中的旧实例。保留原顺序，避免更新时短暂丢失当前标签页。
+        previous?.setActive(false)
         cancellables[box.id] = box.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
-        boxes.append(box)
+        if let previous, let index = boxes.firstIndex(where: { $0 === previous }) {
+            boxes[index] = box
+        } else {
+            boxes.append(box)
+        }
         return true
     }
 

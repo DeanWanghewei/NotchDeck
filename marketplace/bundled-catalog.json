@@ -1,5 +1,6 @@
 {
   "schemaVersion": 2,
+  "packageFormats": ["card-v1"],
   "plugins": [
     {
       "id": "subscriptions",
@@ -23,7 +24,30 @@
       "script": {
         "url": "https://raw.githubusercontent.com/DeanWanghewei/NotchDeck-Plugins/main/adapters/subscriptions/1.0.0/glm.js",
         "sha256": "d37cd3b552b1935f4005207862eb9cadb15256c4d1952ce9df93bf101ceab26a",
-        "version": "1.0.0"
+        "version": "1.0.0",
+        "releaseNotes": "支持 GLM Coding Plan 的用量窗口与重置时间解析。"
+      }
+    },
+    {
+      "id": "world-clock",
+      "name": "世界时钟",
+      "summary": "并排查看五个城市的日期、星期和当地时间",
+      "details": "从北京到洛杉矶，快速核对跨时区会议的当地日期和时间。每个城市根据系统时区数据计算夏令时，面板收起后停止计时。",
+      "systemImage": "globe.asia.australia",
+      "author": "NotchDeck",
+      "version": "1.0.0",
+      "minimumAppVersion": "1.2.0",
+      "capabilities": [
+        "北京、东京、伦敦、纽约、洛杉矶五地时钟",
+        "支持在插件设置里单独开关秒数"
+      ],
+      "releaseNotes": "首次提供五地时钟，可离线安装。后续城市和时区配置可在市场单独更新。",
+      "documentationURL": "https://github.com/DeanWanghewei/NotchDeck/blob/main/marketplace/cards.md",
+      "sourceURL": "https://github.com/DeanWanghewei/NotchDeck/blob/main/marketplace/packages/world-clock/1.0.0/plugin.json",
+      "package": {
+        "format": "card-v1",
+        "url": "https://raw.githubusercontent.com/DeanWanghewei/NotchDeck-Plugins/main/packages/world-clock/1.0.0/plugin.json",
+        "sha256": "c7158dd4a51e5f72f2ff3b3a28b5309dac33cd7244885658561a398cd41da9fa"
       }
     },
     {

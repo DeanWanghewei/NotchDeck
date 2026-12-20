@@ -428,6 +428,64 @@ private final class LifecycleModule: ObservableObject, NotchModule {
 }
 
 final class MediaAndMonitoringTests: XCTestCase {
+    @MainActor
+    func testUnconfiguredMediaDoesNotPoll() throws {
+        let suite = "NotchDeckTests.Media.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let module = MediaModule(settings: SettingsStore(defaults: defaults))
+        module.start()
+        defer { module.stop() }
+        XCTAssertTrue(module.noSourceConfigured)
+        XCTAssertFalse(module.isPolling)
+    }
+
+    func testStreamDecoderHandlesSplitUTF8AndSkipsDamagedOrOversizedFrames() throws {
+        let decoder = MediaStreamDecoder(lineLimit: 96)
+        var tracks: [MediaTrack?] = []
+        func consume(_ chunk: Data) { decoder.consume(chunk) { tracks.append($0) } }
+        let first = Data("{\"payload\":{\"title\":\"现场\",\"duration\":20,\"elapsedTime\":25}}\n".utf8)
+        let split = try XCTUnwrap(first.firstIndex(of: 0xE7)) + 1
+        consume(first[..<split])
+        XCTAssertTrue(tracks.isEmpty)
+        consume(first[split...])
+        consume(Data(repeating: 32, count: 97))
+        consume(Data("{\"payload\":{\"title\":\"超限行的后半段\"}}\n坏数据\n{\"payload\":{}}\n".utf8))
+        XCTAssertEqual(tracks.count, 2)
+        let live = try XCTUnwrap(tracks.first ?? nil)
+        XCTAssertEqual(live.title, "现场")
+        XCTAssertTrue(live.viaAdapter)
+        XCTAssertEqual(live.elapsed, 20)
+        XCTAssertNil(tracks.last ?? nil)
+    }
+
+    func testInvalidAdapterNumbersDoNotOverflowPIDOrProgress() throws {
+        let track = try XCTUnwrap(MediaModule.track(fromAdapterJSON: [
+            "title": "直播", "duration": Double.greatestFiniteMagnitude,
+            "elapsedTime": Double.infinity, "processIdentifier": Int.max
+        ]))
+        XCTAssertEqual(track.duration, 0)
+        XCTAssertEqual(track.elapsed, 0)
+        XCTAssertTrue(track.appName.isEmpty)
+    }
+
+    @MainActor
+    func testVolumePublishesOnlyChangedSnapshots() {
+        let module = VolumeModule()
+        var changes = 0
+        let subscription = module.objectWillChange.sink { changes += 1 }
+        defer { subscription.cancel() }
+        let snapshot = VolumeSnapshot(volume: 40, muted: true, canSetVolume: true, canMute: true)
+        module.apply(snapshot)
+        module.apply(snapshot)
+        XCTAssertEqual(changes, 1)
+        XCTAssertEqual(module.volume, 40)
+        XCTAssertTrue(module.muted && module.canSetVolume && module.canMute)
+        module.apply(VolumeSnapshot())
+        XCTAssertEqual(changes, 2)
+        XCTAssertFalse(module.canSetVolume)
+    }
+
     func testGeneratedMediaScriptWithFixtureApplication() throws {
         // 执行实际 JXA 脚本，但用普通 JS 对象替代应用，避免自动化授权与播放器副作用。
         let fixture = """
@@ -461,6 +519,7 @@ final class MediaAndMonitoringTests: XCTestCase {
             XCTAssertGreaterThan(stats.memoryUsed, 0)
             XCTAssertGreaterThan(stats.diskTotal, 0)
             XCTAssertTrue((0...1).contains(stats.cpuUsage))
+            XCTAssertTrue(stats.cpuHistory.isEmpty)
             sampled.fulfill()
         }
         monitor.start()
@@ -514,6 +573,7 @@ final class MediaAndMonitoringTests: XCTestCase {
         XCTAssertEqual(spotify.title, title)
         XCTAssertEqual(spotify.artist, "A|B")
         XCTAssertEqual(spotify.duration, 180)
+        XCTAssertFalse(spotify.viaAdapter)
         XCTAssertEqual(spotify.elapsed, 75.5)
         let music = try XCTUnwrap(Scripting.parse(String(decoding: raw, as: UTF8.self), bundleID: "com.apple.Music"))
         XCTAssertEqual(music.duration, 180000)
@@ -529,10 +589,13 @@ final class MediaAndMonitoringTests: XCTestCase {
     func testRatesUseElapsedTimeAnd64BitCounters() {
         var sample = NetworkRateSample()
         let initial: UInt64 = 9_000_000_000
-        XCTAssertEqual(sample.update([1: NetworkCounter(inBytes: initial, outBytes: initial)], at: 10).down, 0)
+        XCTAssertNil(sample.update([1: NetworkCounter(inBytes: initial, outBytes: initial)], at: 10))
         let rate = sample.update([1: NetworkCounter(inBytes: initial + 2000, outBytes: initial + 1000)], at: 12)
-        XCTAssertEqual(rate.down, 1000)
-        XCTAssertEqual(rate.up, 500)
+        XCTAssertEqual(rate?.down, 1000)
+        XCTAssertEqual(rate?.up, 500)
+        let idle = sample.update([1: NetworkCounter(inBytes: initial + 2000, outBytes: initial + 1000)], at: 13)
+        XCTAssertEqual(idle?.down, 0)
+        XCTAssertEqual(idle?.up, 0)
     }
 
     func testCounterResetNewInterfaceAndWakeDoNotSpike() {
@@ -540,9 +603,30 @@ final class MediaAndMonitoringTests: XCTestCase {
         _ = sample.update([1: NetworkCounter(inBytes: 1000, outBytes: 1000)], at: 1)
         let reset = sample.update([1: NetworkCounter(inBytes: 0, outBytes: 0),
                                    2: NetworkCounter(inBytes: 99999, outBytes: 99999)], at: 2)
-        XCTAssertEqual(reset.down, 0)
-        XCTAssertEqual(reset.up, 0)
-        XCTAssertEqual(sample.update([1: NetworkCounter(inBytes: 9000, outBytes: 9000)], at: 100).down, 0)
+        XCTAssertNil(reset)
+        XCTAssertNil(sample.update([1: NetworkCounter(inBytes: 9000, outBytes: 9000)], at: 100))
+    }
+
+    func testMachTicksKeepUnsignedBitPatternAndRejectIncompleteCores() {
+        let raw: [integer_t] = [.min, -1, 0, 1]
+        raw.withUnsafeBufferPointer { ticks in
+            XCTAssertEqual(CPUSample.ticks(ticks, coreCount: 1), [[1 << 31, UInt32.max, 0, 1]])
+            XCTAssertNil(CPUSample.ticks(ticks, coreCount: 2))
+        }
+        XCTAssertNil(CPUSample.coreUsage(previous: [[0, 1, 2]], current: [[1, 2, 3, 4]]))
+        XCTAssertNil(CPUSample.coreUsage(previous: [[1, 2, 3, 4]], current: [[]]))
+    }
+
+    @MainActor
+    func testCPUTrendNeedsTwoReadingsAndClampsThePathToItsBounds() {
+        let size = CGSize(width: 420, height: 40)
+        for samples in [[], [0.75]] {
+            XCTAssertTrue(UsageAreaChart(label: "CPU", samples: samples).linePath(in: size).isEmpty)
+        }
+        let chart = UsageAreaChart(label: "CPU", samples: [-0.1, 1.2, 0.25])
+        let line = chart.linePath(in: size)
+        XCTAssertEqual(line.boundingRect, CGRect(origin: .zero, size: size))
+        XCTAssertEqual(line.currentPoint, CGPoint(x: 420, y: 30))
     }
 
     func testCPUTickWrapDoesNotUnderflow() {
@@ -603,6 +687,7 @@ final class MediaAndMonitoringTests: XCTestCase {
         let detailed = expectation(description: "Second sample fills detail fields")
         let subscription = monitor.$stats.dropFirst(2).first().sink { stats in
             XCTAssertFalse(stats.cpuCores.isEmpty, "每核占用应从第二次采样开始可用")
+            XCTAssertEqual(stats.cpuHistory, [stats.cpuUsage])
             XCTAssertTrue(stats.cpuCores.allSatisfy { (0...1).contains($0) })
             XCTAssertEqual(stats.memoryUsed, stats.memoryApp + stats.memoryWired + stats.memoryCompressed)
             XCTAssertLessThanOrEqual(stats.memoryUsed + stats.memoryCached, stats.memoryTotal)

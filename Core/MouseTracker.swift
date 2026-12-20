@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 /// 零权限鼠标悬停检测：NSEvent.mouseLocation + Timer 轮询（0.1s/次，挂入 .common RunLoop 模式）
 ///
@@ -11,29 +12,64 @@ final class MouseTracker {
     var onShouldCollapse: (() -> Void)?
 
     private var timer: Timer?
+    private var subscription: AnyCancellable?
+    private var screen: PanelScreenGeometry?
+    var isPolling: Bool { timer != nil }
     private var hoverDeadline: Date?
     private var leaveDeadline: Date?
     private var hasEnteredPanel = false
 
     private let settings: SettingsStore
+    private let controller: NotchWindowController
     private let panelState: () -> PanelState
     private let panelFrame: () -> NSRect
     private let mouseLocation: () -> NSPoint
-    private let isInNotchHotZone: (NSPoint) -> Bool
+    private let hotZoneOverride: ((NSPoint) -> Bool)?
 
     init(settings: SettingsStore = .shared,
-         panelState: @escaping () -> PanelState = { NotchWindowController.shared.state },
-         panelFrame: @escaping () -> NSRect = { NotchWindowController.shared.panelFrame },
+         controller: NotchWindowController = .shared,
+         panelState: (() -> PanelState)? = nil,
+         panelFrame: (() -> NSRect)? = nil,
          mouseLocation: @escaping () -> NSPoint = { NSEvent.mouseLocation },
-         isInNotchHotZone: @escaping (NSPoint) -> Bool = MouseTracker.isMouseInNotchArea) {
+         isInNotchHotZone: ((NSPoint) -> Bool)? = nil) {
         self.settings = settings
-        self.panelState = panelState
-        self.panelFrame = panelFrame
+        self.controller = controller
+        self.panelState = panelState ?? { controller.state }
+        self.panelFrame = panelFrame ?? { controller.panelFrame }
         self.mouseLocation = mouseLocation
-        self.isInNotchHotZone = isInNotchHotZone
+        self.hotZoneOverride = isInNotchHotZone
     }
 
+    deinit { stop() }
+
     func start() {
+        guard subscription == nil else { return }
+        // 热区只依赖屏幕几何，不必每秒十次枚举屏幕、读取可见区域和菜单栏高度。
+        let screens = NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .merge(with: NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification),
+                   NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.activeSpaceDidChangeNotification))
+            .receive(on: DispatchQueue.main)
+            .map { _ in () }.prepend(())
+            .map { PanelMetrics.targetScreen.map(PanelScreenGeometry.init(screen:)) }
+        subscription = settings.$hoverEnabled.combineLatest(settings.$collapseEnabled, controller.$state, screens)
+            .sink { [weak self] hover, collapse, state, screen in
+                guard let self else { return }
+                self.screen = screen
+                let closed = state == .collapsed || state == .collapsing
+                if closed { self.hasEnteredPanel = false }
+                if !closed || !hover { self.hoverDeadline = nil }
+                if closed || !collapse { self.leaveDeadline = nil }
+                let canHover = hover && (self.hotZoneOverride != nil || screen?.notch != nil)
+                self.setPolling(closed ? canHover : collapse)
+            }
+    }
+
+    private func setPolling(_ enabled: Bool) {
+        guard enabled else {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
         guard timer == nil else { return }
         // 挂入 .common 模式：菜单展开、滑杆拖拽或 Sheet 模态追踪期间悬停/收起轮询不冻结。
         let scheduled = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
@@ -45,58 +81,58 @@ final class MouseTracker {
     }
 
     func stop() {
-        timer?.invalidate()
-        timer = nil
+        subscription = nil
+        setPolling(false)
+        hasEnteredPanel = false
+        hoverDeadline = nil
+        leaveDeadline = nil
     }
 
     func tick(now: Date = Date()) {
         let state = panelState()
-        let mouse = mouseLocation()
-
         if state == .collapsed || state == .collapsing {
-            if state == .collapsed {
-                hasEnteredPanel = false
-            }
+            hasEnteredPanel = false
             leaveDeadline = nil
-
-            if settings.hoverEnabled, isInNotchHotZone(mouse) {
-                if hoverDeadline == nil {
-                    hoverDeadline = now.addingTimeInterval(settings.hoverDelay)
-                } else if now >= hoverDeadline! {
-                    hoverDeadline = nil
-                    // 悬停呼出的面板即使未进入内容区，也应在离开后收起。
-                    hasEnteredPanel = true
-                    onShouldExpand?()
-                }
-            } else {
+            guard settings.hoverEnabled, isInNotchHotZone(mouseLocation()) else {
                 hoverDeadline = nil
+                return
             }
+            guard let deadline = hoverDeadline else {
+                hoverDeadline = now.addingTimeInterval(settings.hoverDelay)
+                return
+            }
+            guard now >= deadline else { return }
+            hoverDeadline = nil
+            // 悬停呼出的面板即使未进入内容区，也应在离开后收起。
+            hasEnteredPanel = true
+            onShouldExpand?()
             return
         }
 
         // 展开中 / 已展开：面板与刘海热区内保持，离开后倒计时收起
         hoverDeadline = nil
+        guard settings.collapseEnabled else {
+            leaveDeadline = nil
+            return
+        }
+        let mouse = mouseLocation()
         let frame = panelFrame()
         if !frame.isEmpty, frame.contains(mouse) {
             hasEnteredPanel = true
             leaveDeadline = nil
-        } else if isInNotchHotZone(mouse) {
+        } else if !hasEnteredPanel || isInNotchHotZone(mouse) {
             leaveDeadline = nil
-        } else if hasEnteredPanel, settings.collapseEnabled {
-            if leaveDeadline == nil {
-                leaveDeadline = now.addingTimeInterval(settings.collapseDelay)
-            } else if now >= leaveDeadline! {
-                leaveDeadline = nil
-                onShouldCollapse?()
-            }
+        } else if let deadline = leaveDeadline {
+            guard now >= deadline else { return }
+            leaveDeadline = nil
+            onShouldCollapse?()
         } else {
-            leaveDeadline = nil
+            leaveDeadline = now.addingTimeInterval(settings.collapseDelay)
         }
     }
 
     /// 热区与面板使用同一块刘海屏，且不延伸到其上方的其他显示器。
-    static func isMouseInNotchArea(_ point: NSPoint) -> Bool {
-        guard let screen = PanelMetrics.targetScreen else { return false }
-        return PanelScreenGeometry(screen: screen).containsInHotZone(point)
+    private func isInNotchHotZone(_ point: NSPoint) -> Bool {
+        hotZoneOverride?(point) ?? screen?.containsInHotZone(point) ?? false
     }
 }
